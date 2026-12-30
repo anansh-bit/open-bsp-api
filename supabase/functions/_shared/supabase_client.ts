@@ -112,20 +112,27 @@ export function createUnsecureClient() {
 export function isServiceRole(
   authorization: string | null | undefined,
 ): boolean {
+  export function isServiceRole(
+  authorization: string | null | undefined,
+): boolean {
   const key = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
   const token = authorization?.replace("Bearer ", "");
 
-  const matches = !!key && !!token && timingSafeEqual(token, key);
+  const secretKeysRaw = Deno.env.get("SUPABASE_SECRET_KEYS");
+  let secretKeys: Record<string, string> = {};
 
-  console.log("SERVICE ROLE AUTH DIAGNOSTIC", {
-    authorizationPresent: !!authorization,
-    bearerPrefixPresent: authorization?.startsWith("Bearer ") ?? false,
-    keyPresent: !!key,
-    tokenPresent: !!token,
-    keyLength: key?.length ?? 0,
-    tokenLength: token?.length ?? 0,
-    matches,
+  try {
+    secretKeys = secretKeysRaw ? JSON.parse(secretKeysRaw) : {};
+  } catch {
+    console.log("Could not parse SUPABASE_SECRET_KEYS");
+  }
+
+  console.log("KEY FORMAT CHECK", {
+    legacyKeyLength: key?.length ?? 0,
+    incomingTokenLength: token?.length ?? 0,
+    newSecretKeyPresent: !!secretKeys.default,
+    newSecretKeyLength: secretKeys.default?.length ?? 0,
   });
 
-  return matches;
+  return !!key && !!token && timingSafeEqual(token, key);
 }
