@@ -8,12 +8,29 @@ import type {
   Part,
 } from "../../_shared/supabase.ts";
 import { isInternal, isToolTrace } from "../../_shared/supabase.ts";
+import type { AgentTool } from "../index.ts";
 
 // The peer as the protocol handlers care about it: a display name resolved
 // from the conversation's contacts_addresses row (or the author agent on a
 // local DM).
 export interface ContactInfo {
   name?: string;
+  /** Their number, digits, where their address is another thing. */
+  phone_number?: string;
+}
+
+/**
+ * Whom the agent answers, as a number to dial: the '+address' spelling is a
+ * phone-space thing. A local DM's address is a roster of agent ids; Telegram's
+ * is a user id, or the number or @handle the account wrote to first.
+ */
+export function phoneOf(
+  { conversation: { service, address }, contact }: RequestContext,
+): string | undefined {
+  if (service === "local" || !address) return undefined;
+  if (service !== "telegram") return `+${address}`;
+  if (address.startsWith("+")) return address;
+  return contact?.phone_number && `+${contact.phone_number}`;
 }
 
 export type AgentRowWithExtra = Omit<AgentRow, "extra"> & {
@@ -37,7 +54,13 @@ export interface RequestContext {
    * answers without their tools, and is told so.
    */
   unavailable?: string[];
+  /** The turn's last step: the agent is offered `respond` alone. */
+  last_step?: boolean;
 }
+
+/** What the agent is told on the last step. */
+export const LAST_STEP =
+  "you have no more tools in this turn, only respond: answer with what you have, and say nothing is done that isn't";
 
 /**
  * What a row says in context, before its own words: the post a comment is on
@@ -76,6 +99,39 @@ export interface ResponseContext {
 }
 
 /**
+ * What `respond` says of itself. An agent may have no instructions, so this is
+ * where a model learns whom it is talking to: without it, a comment under its
+ * post reads as something its owner shows it, and the contact gets notes on
+ * their own words. It holds on a local chat too, whose user is a member.
+ */
+export const RESPOND_DESCRIPTION = [
+  "Default tool. Always call this to send messages to the user, unless you need to call another tool first.",
+  "The user is the person this chat is with, and gets your messages at once, exactly as you write them: talk to them, not about them.",
+  "A <comment> is what the user wrote under one of your organization's posts (<on-post>): answer it as said to you, never describe it, translate it or offer replies to it.",
+  "Call with an empty messages array to skip responding.",
+].join(" ");
+
+/**
+ * A tool's label as it goes in the name the model calls, `<label>__<name>`.
+ * It has no two underscores in a row and none at its ends, so the first `__`
+ * of the name is always where the label stops.
+ */
+export function sanitizeLabel(label: string): string {
+  return label
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9-]+/g, "_")
+    .replace(/^_|_$/g, "");
+}
+
+/** The label and the name in `<label>__<name>`: the name may hold a `__` too. */
+export function splitToolName(name: string): [label: string, name: string] {
+  const [label, ...rest] = name.split("__");
+  return [label, rest.join("__")];
+}
+
+/**
  * The tool name as the model meant it, not as the provider spelled it.
  * gpt-oss (harmony) leaks its own framing into the name it emits — a
  * `functions.` namespace prefix, or a trailing `<|channel|>commentary`
@@ -87,6 +143,43 @@ export interface ResponseContext {
  */
 export function normalizeToolName(name: string): string {
   return name.split("<|")[0].trim().replace(/^functions\./, "");
+}
+
+export const RESPOND_FUNCTION_NAME = "respond";
+
+/**
+ * Whether the model called `respond`. It may put the label of one of the
+ * agent's servers before the name, as every other tool has one: that is still
+ * its answer, unless that server does have a `respond`.
+ */
+export function isRespondCall(called: string, tools: AgentTool[]): boolean {
+  const name = normalizeToolName(called);
+  if (name === RESPOND_FUNCTION_NAME) return true;
+
+  const [label, unlabeled] = splitToolName(name);
+
+  return unlabeled.replace(/^_+/, "") === RESPOND_FUNCTION_NAME &&
+    !tools.some((tool) => tool.label === label && tool.name === unlabeled);
+}
+
+export type RespondMessage =
+  | { type: "text"; text: string }
+  | { type: "file"; uri: string; name?: string; text?: string };
+
+/**
+ * The messages a call to `respond` carries. A model may write the list as
+ * text, JSON within the JSON. A text with nothing in it has nothing to send:
+ * dropped, and a call left with none is the empty list, no reply.
+ */
+export function respondMessages(input: string): RespondMessage[] {
+  const { messages } = JSON.parse(input) as {
+    messages?: RespondMessage[] | string;
+  };
+  const list: RespondMessage[] = typeof messages === "string"
+    ? JSON.parse(messages)
+    : messages ?? [];
+
+  return list.filter((msg) => msg.type !== "text" || msg.text?.trim());
 }
 
 /**

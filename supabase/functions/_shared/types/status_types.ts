@@ -52,8 +52,10 @@ export type WebhookStatus = {
  * external direct chat, where "read" is a single fact owed to the peer. A
  * map keyed by the reader when several can read: contact addresses on
  * external group messages (WhatsApp group participants), agent ids in team
- * chat (each member's own read). The keying follows authorship space —
- * `sender_address` keys for contacts, `agent_id` keys for members.
+ * chat (each member's own read). Also the account's own read on another
+ * device, on telegram: under its address, nothing is owed for it. The keying
+ * follows authorship space — `sender_address` keys for contacts, `agent_id`
+ * keys for members.
  *
  * The status merge is recursive merge-patch, so concurrent readers
  * accumulate key by key, and a `null` value retracts one. Readers that only
@@ -66,7 +68,8 @@ export type IncomingStatus = {
   // automation reads, and the column default sets it on every insert that
   // omits a status — so a writer describing something already finished (a
   // history replay of a months-old message) has to state the retraction, not
-  // merely leave it out.
+  // merely leave it out. The webhooks state it on a live message, whose row may
+  // be there before it (_shared/arm.ts).
   pending?: string | null;
   read?: Receipt; // per-member map in team chat; scalar elsewhere
   played?: Receipt; // a voice note heard, a view-once medium opened (whatsapp-web)

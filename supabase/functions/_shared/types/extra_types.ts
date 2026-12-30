@@ -52,6 +52,8 @@ export type WhatsAppOrganizationAddressExtra = {
   // whatsapp-web (also when WhatsApp says the account's picture or about
   // changed).
   profile?: WhatsAppBusinessProfile | WhatsAppWebProfile;
+  // whatsapp-web only: the name its person goes by, read with the profile.
+  name?: string;
   // Where the number stands with Meta, as the daily read or a webhook says it,
   // and since when (see _shared/whatsapp_standing.ts): its quality rating (GREEN,
   // YELLOW, RED, UNKNOWN), its throughput (STANDARD, HIGH) and its business
@@ -219,6 +221,16 @@ export type SlackOrganizationAddressExtra = {
   new_scopes?: string[];
 };
 
+// The address is the account's user id on Telegram.
+export type TelegramOrganizationAddressExtra = {
+  phone_number?: string; // digits, without the +
+  // What Telegram shows of the account, as the bridge reads it when it
+  // connects, daily since, and when Telegram says it changed.
+  name?: string;
+  username?: string; // without the @
+  profile?: TelegramProfile;
+};
+
 // A vault column (see store_vault) as it reads: `true` for each value held,
 // at its place.
 export type VaultKeys<T> = {
@@ -292,7 +304,8 @@ export type OrganizationAddressExtra =
   | WhatsAppOrganizationAddressExtra
   | InstagramOrganizationAddressExtra
   | SlackOrganizationAddressExtra
-  | TikTokOrganizationAddressExtra;
+  | TikTokOrganizationAddressExtra
+  | TelegramOrganizationAddressExtra;
 
 /**
  * Only the service role writes this on every service but `local` — RLS grants
@@ -310,9 +323,13 @@ export type ConversationExtra = {
    * VISIBILITY, so members write that table on `local` alone (05-12), while a
    * preference must be settable on anything you can see. They need a table of
    * their own.
+   *
+   * `archived` is when a member did it; true or false, as `muted` is, where a
+   * bridge says how the account has the chat on its phone.
    */
-  archived?: string;
+  archived?: string | boolean;
   pinned?: string;
+  muted?: boolean;
   /**
    * A member-defined room (`type` = 'direct') with more than two people —
    * Slack's mpim. The arity a mirror service's opaque channel id cannot show;
@@ -373,6 +390,39 @@ export type WhatsAppWebProfile = {
   read_at: string; // ISO
 };
 
+// A person's profile as the Telegram bridge posts it, whole at each read.
+export type TelegramProfile = {
+  about: string;
+  // "YYYY-MM-DD", or "--MM-DD" when it says no year; only on an account's own.
+  birthday?: string;
+  picture_id: string; // Telegram's id of the picture
+  picture: string; // the picture as stored (internal://)
+  // Telegram's flags of the picture, when there is one: whether the account
+  // set it for them itself (personal), and whether they are its contact.
+  visibility?: {
+    personal: boolean;
+    min: boolean;
+    contact: boolean;
+    mutual: boolean;
+  };
+  read_at: string; // ISO
+};
+
+// A profile as either bridge posts it.
+export type BridgeProfile = WhatsAppWebProfile | TelegramProfile;
+
+// The address is the person's user id on Telegram; their number or @handle for
+// one the account wrote to by it first.
+export type TelegramContactAddressExtra = {
+  name?: string;
+  username?: string;
+  phone_number?: string; // digits, without the +, when Telegram shows it
+  // Their id, on a contact whose address is their number or @handle: what
+  // comes from the id is filed under this contact.
+  user_id?: string;
+  profile?: TelegramProfile;
+};
+
 export type InstagramContactAddressExtra = {
   name?: string;
   username?: string;
@@ -418,7 +468,8 @@ export type ContactAddressExtra =
   | WhatsAppContactAddressExtra
   | InstagramContactAddressExtra
   | SlackContactAddressExtra
-  | TikTokContactAddressExtra;
+  | TikTokContactAddressExtra
+  | TelegramContactAddressExtra;
 
 // The display name of a contacts_addresses row: the name the user saved in
 // the service's address book (synced) wins over the name the contact set for
@@ -533,7 +584,13 @@ export type AIAgentExtra = {
    */
   welcome_message?: string;
   description?: string;
+  /**
+   * `anthropic`, `openai`, `google`, `groq`, or the URL of another provider.
+   * On Chat Completions, an agent with none, no `model` and no key of its own
+   * runs on Anthropic; any other with none runs on OpenAI.
+   */
   api_url?: string;
+  /** None: the provider's cheapest one offered on credits. */
   model?: string;
   protocol?: "chat_completions" | "responses";
   max_messages?: number;

@@ -8,6 +8,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import * as log from "./logger.ts";
 import { retrying } from "./media.ts";
 import { clearDeadToken } from "./connections.ts";
+import { splitScopes } from "./scopes.ts";
 import type { Json } from "./db_types.ts";
 import type {
   OrganizationAddressIssue,
@@ -22,26 +23,31 @@ const APP_ID = Deno.env.get("TIKTOK_APP_ID") ?? "";
 const APP_SECRET = Deno.env.get("TIKTOK_APP_SECRET") ?? "";
 
 /**
- * Scopes requested on authorize: the list in the developer portal's "TikTok
- * account holder authorization URL", which shows what the app was granted.
- * Business Messaging has no scope of its own; the approved product grants it.
+ * Scopes requested on authorize. The developer portal's "TikTok account holder
+ * authorization URL" shows which ones the app was granted; one it lacks goes in
+ * TIKTOK_TEST_SCOPES, which leaves it to test accounts. Business Messaging's
+ * own (message.list.read, message.list.send, message.list.manage) aren't here:
+ * our app has no approval for it.
  */
-export const SCOPES: string[] = [
-  "user.info.basic",
-  "user.info.username",
-  "user.info.stats",
-  "user.info.profile",
-  "user.account.type",
-  "user.insights",
-  "video.list",
-  "video.insights",
-  "comment.list",
-  "comment.list.manage",
-  "video.publish",
-  "video.upload",
-  "biz.spark.auth",
-  "discovery.search.words",
-];
+export const { scopes: SCOPES, test_scopes: TEST_SCOPES } = splitScopes(
+  [
+    "user.info.basic",
+    "user.info.username",
+    "user.info.stats",
+    "user.info.profile",
+    "user.account.type",
+    "user.insights",
+    "video.list",
+    "video.insights",
+    "comment.list",
+    "comment.list.manage",
+    "video.publish",
+    "video.upload",
+    "biz.spark.auth",
+    "discovery.search.words",
+  ],
+  Deno.env.get("TIKTOK_TEST_SCOPES"),
+);
 
 export class TikTokError extends Error {
   /** The envelope's code when TikTok answered; absent on a transport error. */
@@ -209,14 +215,20 @@ function credentials() {
 
 /**
  * Composes the TikTok account holder authorize URL. TikTok redirects back to
- * `redirect_uri` with a `code`; `state` guards it against CSRF.
+ * `redirect_uri` with a `code`; `state` guards it against CSRF. `test` is a
+ * test account's login, asked for TEST_SCOPES too.
  */
-export function buildAuthorizeUrl(redirect_uri: string, state?: string) {
+export function buildAuthorizeUrl(
+  redirect_uri: string,
+  state?: string,
+  test = false,
+) {
   const { client_id } = credentials();
+  const scopes = test ? [...SCOPES, ...TEST_SCOPES] : SCOPES;
 
   const url = new URL(AUTHORIZE_URL);
   url.searchParams.set("client_key", client_id);
-  url.searchParams.set("scope", SCOPES.join(","));
+  url.searchParams.set("scope", scopes.join(","));
   url.searchParams.set("response_type", "code");
   url.searchParams.set("redirect_uri", redirect_uri);
   if (state) url.searchParams.set("state", state);
@@ -537,6 +549,8 @@ export type TikTokComment = {
   unique_identifier?: string;
   create_time?: string; // seconds
   text?: string;
+  /** Its picture, when it is one. A sticker comes without it, or any text. */
+  image_url?: string;
   /** Whether the account itself wrote it. */
   owner?: boolean;
   status?: "PUBLIC" | "HIDDEN";
@@ -566,6 +580,7 @@ export async function getComment(
 /** A post of the account's, as /business/video/list/ has it. */
 export type TikTokVideo = {
   item_id?: string;
+  create_time?: string | number; // seconds
   share_url?: string;
   caption?: string;
   thumbnail_url?: string; // expires
@@ -583,7 +598,13 @@ export async function getVideo(
       access_token,
       query: {
         business_id,
-        fields: ["item_id", "share_url", "caption", "thumbnail_url"],
+        fields: [
+          "item_id",
+          "create_time",
+          "share_url",
+          "caption",
+          "thumbnail_url",
+        ],
         filters: { video_ids: [video_id] },
       },
     },
@@ -627,6 +648,22 @@ export async function commentOnPost(
   );
 
   return data?.comment_id || undefined;
+}
+
+/**
+ * Likes a comment, or a reply, on one of the account's posts, or takes the
+ * like back.
+ */
+export async function likeComment(
+  business_id: string,
+  comment_id: string,
+  action: "LIKE" | "UNLIKE",
+  access_token: string,
+): Promise<void> {
+  await tiktokApi(
+    "/business/comment/like/",
+    { access_token, body: { business_id, comment_id, action } },
+  );
 }
 
 /**

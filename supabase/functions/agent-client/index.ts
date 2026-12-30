@@ -1,6 +1,6 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import * as log from "../_shared/logger.ts";
-import { corsHeaders } from "../_shared/cors.ts";
+import { inBackground } from "../_shared/background.ts";
 import {
   type AgentVault,
   type AIAgentExtra,
@@ -18,6 +18,7 @@ import {
   type MessageInsert,
   type MessageRow,
   type OutgoingMessage,
+  type OutgoingStatus,
   type Part,
   POST_KINDS,
   type TextPart,
@@ -30,23 +31,16 @@ import { callTool, initMCP, type MCPServer } from "./tools/mcp.ts";
 import { Toolbox } from "./tools/index.ts";
 import { z } from "zod";
 import Ajv2020 from "ajv";
-import type {
-  AgentRowWithExtra,
-  ContactInfo,
-  ResponseContext,
+import {
+  type AgentRowWithExtra,
+  type ContactInfo,
+  type ResponseContext,
+  sanitizeLabel,
 } from "./protocols/base.ts";
-import { getFileMetadata } from "../_shared/media.ts";
+import { type FileMetadata, getFileMetadata } from "../_shared/media.ts";
 import { splitText } from "../_shared/split_text.ts";
-import { chatOfComment, holdsComments, readChat } from "../_shared/chat.ts";
+import { chatOfComment, readChat } from "../_shared/chat.ts";
 import { readReach, type Send, unsendable } from "../_shared/inbox.ts";
-
-const sanitizeLabel = (label: string) => {
-  return label
-    .toLowerCase()
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/[^a-z0-9_-]/g, "_");
-};
 
 // An agent's tools as they run: each with the secrets the agent's vault keeps
 // under its label (headers, password, token).
@@ -106,7 +100,8 @@ const MEDIA_PREPROCESSING_POLLING_INTERVAL = 5 * 1000; // 5 seconds
  * timestamp vs created_at
  *
  *  - timestamp is given by the service (i.e. WhatsApp) servers.
- *  - created_at is the insertion timestamp in our database.
+ *  - created_at is when the message arrived in our database (its row may have
+ *    been there before it, see set_message_arrival).
  *
  *  The contact might send several messages very close in time. The goal is to react
  *  once for the whole batch. Each message will trigger a function. Only one of them
@@ -222,14 +217,9 @@ async function reportUnreachable(
   }
 }
 
-Deno.serve(async (req) => {
-  if (!isServiceRole(req.headers.get("Authorization"))) {
-    return new Response("Unauthorized", { status: 401 });
-  }
-
+/** Has the organization's agent answer a message, where it is to. */
+async function answer(incoming: MessageRow): Promise<void> {
   const client = createUnsecureClient();
-
-  const incoming = ((await req.json()) as WebhookPayload<MessageRow>).record!;
 
   // NO AI ANSWER TO A TIKTOK COMMENT
   //
@@ -240,7 +230,7 @@ Deno.serve(async (req) => {
   if (incoming.service === "tiktok" && incoming.content.kind === "comment") {
     log.info(`Message ${incoming.id} is a TikTok comment. Skipping response.`);
 
-    return new Response("ok", { headers: corsHeaders });
+    return;
   }
 
   // RETRIEVE CONVERSATION + ORGANIZATION + AGENTS (via organization, one-hop join)
@@ -275,7 +265,7 @@ Deno.serve(async (req) => {
       `Message ${incoming.id} is in a publication, with no chat to answer it in. Skipping response.`,
     );
 
-    return new Response("ok", { headers: corsHeaders });
+    return;
   }
 
   const conv = chat === filedIn.id ? filedIn : await loadConversation(chat);
@@ -338,7 +328,7 @@ Deno.serve(async (req) => {
   if (TEAM_CHAT_SERVICES.has(conv.service) && !dmAI) {
     log.info(`Conversation ${conv.id} is team chat. Skipping response.`);
 
-    return new Response("ok", { headers: corsHeaders });
+    return;
   }
 
   // RETRIEVE CONTACT (external services only)
@@ -372,7 +362,9 @@ Deno.serve(async (req) => {
       .throwOnError();
 
     if (contact_address) {
-      contact = { name: contactName(contact_address.extra) };
+      const { extra } = contact_address;
+      const { phone_number } = (extra ?? {}) as { phone_number?: string };
+      contact = { name: contactName(extra), phone_number };
     }
   }
 
@@ -405,6 +397,46 @@ Deno.serve(async (req) => {
       ? m.agent_id !== null && m.agent_id !== dmAI?.id && !isInternal(m)
       : fromContact(m);
 
+  // WHETHER THE MESSAGE IS STILL TO BE ANSWERED
+  //
+  // Asked of the chat as it stands after the delay, before each request to the
+  // model and before its answer goes out. What settles it, if anything:
+  //
+  //  - a newer message of the peer's, by arrival: it has a run of its own,
+  //    which answers it with this one in view;
+  //  - an answer of the organization's: anything that went out from it after
+  //    the peer last wrote (a reaction writes nothing), save the agent's own.
+  //    By when things were said, as a message can reach us after the reply to
+  //    it. Once the peer writes again, the agent may answer.
+  const settledBy = (chat: MessageRow[]) => {
+    const newest = getNewestIncomingMessage(incoming, chat, fromPeer);
+
+    if (newest && newest.id !== incoming.id) return newest;
+
+    // WhatsApp says when in whole seconds. Within one, by arrival; and of two
+    // that arrived together, the organization's comes after: a greeting that
+    // goes out at once is stored with the message it greets.
+    const second = (m: MessageRow) => Math.floor(+new Date(m.timestamp) / 1000);
+    const inOrder = (a: MessageRow, b: MessageRow) =>
+      second(a) - second(b) ||
+      +new Date(a.created_at) - +new Date(b.created_at);
+    const last = chat
+      .filter((m) => fromPeer(m) && m.content.kind !== "reaction")
+      .sort(inOrder).at(-1);
+
+    // Not a note, nor a failed message, nor one the service put off, until then.
+    const wentOut = (m: MessageRow) => {
+      const { failed, pending, rescheduled } = m.status as OutgoingStatus;
+
+      return !isInternal(m) && !failed && !(pending && rescheduled);
+    };
+
+    return chat.find((m) =>
+      !fromPeer(m) && m.agent_id !== agent?.id && wentOut(m) &&
+      (!last || inOrder(m, last) >= 0)
+    );
+  };
+
   // WAIT FOR A NEWER MESSAGE
 
   const delay = (agent?.extra?.response_delay_seconds ?? RESPONSE_DELAY_SECS) *
@@ -418,48 +450,60 @@ Deno.serve(async (req) => {
 
   // RETRIEVE MESSAGES
 
-  // The chat: a contact's comments too.
-  const messagesMixedVersions = await readChat<MessageRow>(client, conv, "*", {
-    scope: (q) =>
-      q
-        .gt(
-          "timestamp",
-          new Date(+new Date() - MESSAGES_TIME_LIMIT).toISOString(),
-        ) // Time constraint for the conversation.
-        .lte("timestamp", new Date().toISOString()), // Scheduled messages have a future timestamp.
-    limit: MESSAGES_QUANTITY_LIMIT, // Size constraint for the conversation.
-  });
+  // The chat: a contact's comments too. `spoken` leaves out the record-only
+  // rows, which a run writes as it goes and could fill the limit with.
+  const readMessages = async ({ spoken = false } = {}) => {
+    const messagesMixedVersions = await readChat<MessageRow>(
+      client,
+      conv,
+      "*",
+      {
+        scope: (q) => {
+          const recent = q
+            .gt(
+              "timestamp",
+              new Date(+new Date() - MESSAGES_TIME_LIMIT).toISOString(),
+            ) // Time constraint for the conversation.
+            .lte("timestamp", new Date().toISOString()); // Scheduled messages have a future timestamp.
 
-  // v0 is out of support: rows that predate the v1 content schema are
-  // simply not part of the context window any more.
-  const messages = messagesMixedVersions
-    .filter((m) => m.content.version === "1") as MessageRow[];
+          return spoken ? recent.is("content->internal", null) : recent;
+        },
+        limit: MESSAGES_QUANTITY_LIMIT, // Size constraint for the conversation.
+      },
+    );
 
-  // Query was done in descending order to apply the limit.
-  // We need the messages in chronological order, though.
-  messages.reverse();
+    // v0 is out of support: rows that predate the v1 content schema are
+    // simply not part of the context window any more. Nor is a row that holds
+    // nothing yet, as a receipt or a delete that came before its message.
+    const messages = messagesMixedVersions
+      .filter((m) => m.content.version === "1") as MessageRow[];
 
-  // CHECK IF THERE IS A NEWER MESSAGE
-  const newestMessage = getNewestIncomingMessage(incoming, messages, fromPeer);
+    // Query was done in descending order to apply the limit.
+    // We need the messages in chronological order, though.
+    return messages.reverse();
+  };
+
+  const messages = await readMessages();
+
+  const settled = settledBy(messages);
+
+  if (settled) {
+    log.info(
+      `Message ${settled.id} settles ${incoming.id} in conversation ${conv.id}. Skipping response.`,
+    );
+
+    return;
+  }
 
   // The incoming message can fall outside the context window — a timestamp
   // older than it, as a backfill's has, or crowded out by newer ones — and
   // with no newer peer message there is nothing in view to answer.
-  if (!newestMessage) {
+  if (!messages.some((m) => m.id === incoming.id)) {
     log.info(
       `Message ${incoming.id} is outside the context window of conversation ${conv.id}. Skipping response.`,
     );
 
-    return new Response("ok", { headers: corsHeaders });
-  }
-
-  if (newestMessage.id !== incoming.id) {
-    // Then the newest message is not the incoming one that triggered this edge function.
-    log.info(
-      `Newer message ${newestMessage.id} found for conversation ${conv.id}. Skipping response.`,
-    );
-
-    return new Response("ok", { headers: corsHeaders });
+    return;
   }
 
   // SESSION RESTART if /new is found — USEFUL FOR WHATSAPP TESTING
@@ -506,7 +550,7 @@ Deno.serve(async (req) => {
     log.info(
       `No active AI agents found for conversation ${conv.id}. Skipping response.`,
     );
-    return new Response("ok", { headers: corsHeaders });
+    return;
   }
 
   // TEXT LIMITS
@@ -575,22 +619,31 @@ Deno.serve(async (req) => {
   //
   // What can't reach the contact now is not queued: the service would refuse
   // it at dispatch, where the agent never hears it, and the part that went
-  // may spend what the rest needed (a comment lets one text through). Why,
-  // and whether an answer of another shape could go; nothing when it can.
+  // may spend what the rest needed (a comment lets one text through). Nor is
+  // an answer with a file that isn't there. Why, and whether an answer of
+  // another shape could go; nothing when it can.
   // `complete`: no more of the answer follows.
 
   const refusal = async (rows: MessageInsert[], complete: boolean) => {
     const sends = rows
       .filter((m) => !isInternal(m))
-      .map((m) => m.content as Send);
+      .map((m) => m.content as Send & { file?: FileMetadata });
 
     if (!sends.length) return;
 
+    const missing = sends.flatMap(({ file }) => file?.missing ? [file] : []);
+    const there = sends.filter(({ file }) => !file?.missing);
+
     const reach = await readReach(client, conv);
-    const why = unsendable(conv.service, reach, sends, {
-      complete,
-      textLimit: reach?.privately ? await textLimit("text") : undefined,
-    });
+    const why = [
+      ...missing.map(({ uri }) =>
+        `There is no file ${uri}: name one that exists, or answer without it.`
+      ),
+      unsendable(conv.service, reach, there, {
+        complete,
+        textLimit: reach?.privately ? await textLimit("text") : undefined,
+      }),
+    ].filter(Boolean).join("\n");
 
     return why &&
       { why, reshape: !reach || reach.open || Boolean(reach.privately) };
@@ -644,7 +697,7 @@ Deno.serve(async (req) => {
         })))
         .throwOnError();
 
-      return new Response("ok", { headers: corsHeaders });
+      return;
     }
   }
 
@@ -727,6 +780,7 @@ Deno.serve(async (req) => {
     contact,
     agent: agent as AgentRowWithExtra,
     unavailable: [] as string[],
+    last_step: false,
   };
 
   if (agent.extra.tools) {
@@ -749,50 +803,6 @@ Deno.serve(async (req) => {
    *
    * context.tools -> tools + expanded mcp tools
    */
-
-  // A peer message newer than the incoming one. It has a run of its own,
-  // which answers it with this one in view: this run then stops, wherever it
-  // is.
-  const newerPeerMessage = async (): Promise<MessageRow | null> => {
-    // In the chat: a newer comment of the contact's counts too.
-    if (holdsComments(conv)) {
-      return (await readChat<MessageRow>(client, conv, "*", {
-        scope: (q) =>
-          q.not("sender_address", "is", null).gt(
-            "created_at",
-            incoming.created_at,
-          ),
-        limit: 1,
-      }))[0] ?? null;
-    }
-
-    // The organization is named for the index by arrival, which starts with it:
-    // without it a chat of tens of thousands of messages is read whole.
-    const newerQuery = client
-      .from("messages")
-      .select()
-      .eq("organization_id", organization_id)
-      .eq("conversation_id", conv.id)
-      .gt("created_at", incoming.created_at);
-
-    // The fromPeer predicate, expressed as filters the database can apply.
-    if (conv.service === "local") {
-      newerQuery
-        .not("agent_id", "is", null)
-        .neq("agent_id", agent.id)
-        .is("content->internal", null);
-    } else {
-      newerQuery.not("sender_address", "is", null);
-    }
-
-    const { data } = await newerQuery
-      .order("created_at", { ascending: true })
-      .limit(1)
-      .maybeSingle()
-      .throwOnError();
-
-    return data;
-  };
 
   const mcpServers: Map<string, MCPServer> = new Map();
 
@@ -863,20 +873,20 @@ Deno.serve(async (req) => {
         }
       }
 
-      // CHECK IF THERE IS A NEWER INCOMING MESSAGE (posterior to the incoming one)
+      // CHECK WHETHER THE MESSAGE IS STILL TO BE ANSWERED
 
-      const new_message = await newerPeerMessage();
+      const settled = settledBy(await readMessages({ spoken: true }));
 
-      if (new_message) {
+      if (settled) {
         log.info(
-          `Newer message ${new_message.id} for conversation ${conv.id} found while processing tool use messages and/or waiting for pending preprocessing. Skipping response.`,
+          `Message ${settled.id} settled ${incoming.id} in conversation ${conv.id} while processing tool use messages and/or waiting for pending preprocessing. Skipping response.`,
         );
 
         // The one exit that bypasses the clearInterval below — without this,
         // the keep-alive goes on stamping `typing` until the isolate dies.
         clearInterval(typingInterval);
 
-        return new Response("ok", { headers: corsHeaders });
+        return;
       }
 
       // MCP SERVERS INITIALIZATION
@@ -926,7 +936,12 @@ Deno.serve(async (req) => {
        */
       const tools: AgentTool[] = [];
 
-      for (const toolConfig of agent.extra.tools || []) {
+      // On the last step it can only answer: a turn that ends on a tool leaves
+      // whoever wrote without a word.
+      context.last_step = iteration === max_iterations;
+      const configs = context.last_step ? [] : agent.extra.tools || [];
+
+      for (const toolConfig of configs) {
         if (toolConfig.provider !== "local") {
           continue;
         }
@@ -1145,13 +1160,13 @@ Deno.serve(async (req) => {
               parts = [part];
 
               if (result.file_uri) {
-                part.artifacts = [
-                  {
-                    type: "file",
-                    kind: "document",
-                    file: await getFileMetadata(client, result.file_uri),
-                  },
-                ];
+                const file = await getFileMetadata(client, result.file_uri);
+
+                if (file.missing) {
+                  throw new Error(`There is no file ${file.uri}`);
+                }
+
+                part.artifacts = [{ type: "file", kind: "document", file }];
               }
 
               break;
@@ -1216,19 +1231,19 @@ Deno.serve(async (req) => {
         shouldContinue = false;
 
         // The answer is in, and the model took seconds to write it: often
-        // more than the peer takes to write again. What they wrote meanwhile
-        // has its own run, which answers both; this answer would be a first
-        // reply to half of it.
-        const newer = await newerPeerMessage();
+        // more than the peer takes to write again, or a member to answer.
+        // After the peer's, this one would be a first reply to half of what
+        // they said; after the organization's, a second one.
+        const settled = settledBy(await readMessages({ spoken: true }));
 
-        if (newer) {
+        if (settled) {
           log.info(
-            `Newer message ${newer.id} for conversation ${conv.id} came in while the agent was answering. Dropping its answer.`,
+            `Message ${settled.id} settled ${incoming.id} in conversation ${conv.id} while the agent was answering. Dropping its answer.`,
           );
 
           clearInterval(typingInterval);
 
-          return new Response("ok", { headers: corsHeaders });
+          return;
         }
       }
     } catch (error) {
@@ -1364,8 +1379,34 @@ Deno.serve(async (req) => {
     }
   }
   */
+}
 
-  // The caller is pg_net, which discards the body — don't serialize the
-  // whole conversation into it.
-  return new Response("ok", { headers: corsHeaders });
+Deno.serve(async (req) => {
+  if (!isServiceRole(req.headers.get("Authorization"))) {
+    return new Response("Unauthorized", { status: 401 });
+  }
+
+  const incoming = ((await req.json()) as WebhookPayload<MessageRow>).record!;
+
+  // The caller is pg_net, which starts its next requests, every organization's
+  // sends among them, once the slowest of these has its answer: it isn't kept
+  // waiting for the agent's.
+  const work = answer(incoming);
+
+  if (
+    inBackground(
+      work.catch((error) =>
+        log.error("Could not answer the message", {
+          message_id: incoming.id,
+          conversation_id: incoming.conversation_id,
+          error: error instanceof Error ? error.stack : error,
+        })
+      ),
+    )
+  ) {
+    return new Response(null, { status: 202 });
+  }
+
+  await work;
+  return new Response("ok");
 });

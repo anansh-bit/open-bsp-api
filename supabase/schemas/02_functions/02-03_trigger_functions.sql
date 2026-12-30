@@ -266,6 +266,11 @@ begin
     return null;
   end if;
 
+  -- Two organizations connecting it at once would each miss the other below.
+  perform pg_advisory_xact_lock(
+    hashtextextended(new.service || ':' || new.address, 0)
+  );
+
   update public.organizations_addresses
   set status = 'disconnected', issue = '{"reason": "moved"}', vault = null
   where service = new.service
@@ -669,8 +674,9 @@ $$;
 -- Whichever comes first is the row (the webhooks upsert an edit or a delete on
 -- its message's external_id), and the later word wins:
 --
---   an edit landing on its message changes the text and who it names, nothing
---     else, and an older edit than the row's changes nothing;
+--   an edit landing on its message changes the text and who it names, and the
+--     medium when it brings one (Telegram's), nothing else, and an older edit
+--     than the row's changes nothing;
 --   an edit landing on a row still without content (a receipt or a delete that
 --     came before its message) is kept whole, as one that comes first is;
 --   anything else landing on an edited message, as the message itself arriving
@@ -701,11 +707,32 @@ begin
       new.status := new.status - 'edited';
     elsif old.content <> '{}'::jsonb then
       -- An absent `mentions` is null, which the merge takes as removal: the
-      -- edit's mentions replace the message's.
+      -- edit's mentions replace the message's. So does its medium, whole: what
+      -- the old file said and the new one doesn't goes, and what was read from
+      -- the old one (`artifacts`) with it. A placeholder, which can be of that
+      -- same file, leaves a stored one as it is.
       new.content := jsonb_build_object(
         'text', new.content->'text',
         'mentions', new.content->'mentions'
-      );
+      ) || case
+        when new.content->'file'->>'uri' is not null
+          or new.content->>'kind' = 'media_placeholder'
+          and old.content->'file'->>'uri' is null
+        then jsonb_build_object(
+          'type', new.content->'type',
+          'kind', new.content->'kind',
+          'data', new.content->'data',
+          'file', coalesce(
+            (
+              select jsonb_object_agg(k, null)
+              from jsonb_object_keys(old.content->'file') as k
+            ),
+            '{}'::jsonb
+          ) || (new.content->'file'),
+          'artifacts', null
+        )
+        else '{}'::jsonb
+      end;
     end if;
   elsif old.status ? 'edited' then
     new.content := new.content - 'text' - 'mentions';
@@ -733,6 +760,32 @@ begin
   elsif new.content->>'type' = 'file'
     and old.content->>'kind' = 'media_placeholder' then
     new.content := new.content || '{"data": null}'::jsonb;
+  end if;
+
+  return new;
+end;
+$$;
+
+-- BEFORE UPDATE, ahead of the status merge: a contact's live message landing on
+-- a row already there. A receipt or an edit that came before it made the row
+-- (see keep_message_edits), and the message arrives with this update: it arms
+-- the row, which wakes what a new row wakes (the _on_update triggers), and
+-- created_at is when it arrived, as on an insert (before_insert_on_messages).
+--
+-- The arm bit says nothing on a row that no message arrives on: one already
+-- armed, one deleted, and one that holds what the account itself wrote, whose
+-- echo this is (a member's send from Slack, a chat with oneself on Instagram).
+create function public.set_message_arrival() returns trigger
+language plpgsql
+as $$
+begin
+  if old.status->>'pending' is not null
+    or old.status ? 'deleted'
+    or (old.sender_address is null and old.content <> '{}'::jsonb)
+  then
+    new.status := new.status - 'pending';
+  else
+    new.created_at := now();
   end if;
 
   return new;

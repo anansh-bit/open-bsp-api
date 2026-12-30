@@ -5,6 +5,7 @@ import {
   canConnect,
   isQuotaError,
   markNewScopes,
+  readFirstMetrics,
   recordRefusedConnection,
   sameExcept,
 } from "../_shared/connections.ts";
@@ -21,6 +22,7 @@ import {
   type TikTokProfile,
   tokenFields,
 } from "../_shared/tiktok.ts";
+import { askedScopes } from "../_shared/scopes.ts";
 import { storePicture } from "../_shared/media.ts";
 import type {
   createClient,
@@ -192,6 +194,10 @@ export async function performTikTokLogin(
     message: "TikTok account connected",
   });
 
+  if (extra.scopes?.includes("user.insights")) {
+    await readFirstMetrics(client, "tiktok", payload.organization_id, open_id);
+  }
+
   return data;
 }
 
@@ -200,11 +206,10 @@ export async function performTikTokLogin(
  * markNewScopes).
  */
 export function markNewTikTokScopes(client: Client) {
-  return markNewScopes(client, "tiktok", (extra) => {
-    const { requested_scopes, scopes } =
-      extra as TikTokOrganizationAddressExtra;
-    return { asking: SCOPES, asked: requested_scopes ?? scopes };
-  });
+  return markNewScopes(client, "tiktok", (extra) => ({
+    asking: SCOPES,
+    asked: askedScopes(extra as TikTokOrganizationAddressExtra),
+  }));
 }
 
 /**

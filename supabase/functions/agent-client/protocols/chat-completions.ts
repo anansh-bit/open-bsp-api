@@ -23,14 +23,21 @@ import {
   contextHeaders,
   failedTurnNote,
   inContext,
+  isRespondCall,
+  LAST_STEP,
   normalizeToolName,
+  phoneOf,
   type RequestContext,
+  RESPOND_DESCRIPTION,
+  RESPOND_FUNCTION_NAME,
+  respondMessages,
   type ResponseContext,
+  splitToolName,
 } from "./base.ts";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { AgentTool } from "../index.ts";
 import * as log from "../../_shared/logger.ts";
-import { defaultModel } from "./catalog.ts";
+import { agentProvider, defaultModel } from "./catalog.ts";
 import { getFileMetadata } from "../../_shared/media.ts";
 import { serializePartAsXML } from "./serializer.ts";
 import dayjs from "dayjs";
@@ -72,14 +79,11 @@ class ChatClient extends OpenAI {
   }
 }
 
-const RESPOND_FUNCTION_NAME = "respond";
-
 const RESPOND_TOOL: ChatCompletionTool = {
   type: "function",
   function: {
     name: RESPOND_FUNCTION_NAME,
-    description:
-      "Default tool. Always call this to send messages to the user, unless you need to call another tool first. Call with an empty messages array to skip responding.",
+    description: RESPOND_DESCRIPTION,
     parameters: {
       type: "object",
       properties: {
@@ -434,12 +438,7 @@ export class ChatCompletionsHandler
       now: dayjs.utc().format("dddd, YYYY-MM-DD HH:mm [UTC]"),
       user: {
         name: this.context.contact?.name,
-        // The '+address' spelling is a phone-space thing; a local DM's
-        // address is a roster of agent ids, not something to dial.
-        phone: this.context.conversation.service !== "local" &&
-            this.context.conversation.address
-          ? "+" + this.context.conversation.address
-          : undefined,
+        phone: phoneOf(this.context),
       },
       // Servers that could not be reached: their tools are not offered.
       ...(this.context.unavailable?.length
@@ -449,6 +448,7 @@ export class ChatCompletionsHandler
           ),
         }
         : {}),
+      ...(this.context.last_step && { last_step: LAST_STEP }),
     };
 
     let content = inspect(context, {
@@ -487,7 +487,7 @@ export class ChatCompletionsHandler
       },
     }));
 
-    if (multiMessageResponse(agent)) {
+    if (multiMessageResponse(agent) || this.context.last_step) {
       chatCompletionTools.push(RESPOND_TOOL);
     }
 
@@ -533,10 +533,10 @@ export class ChatCompletionsHandler
   ): Promise<ChatCompletionsResponse> {
     const { agent, organization } = this.context;
 
-    let provider = agent.extra.api_url;
-    let baseURL = agent.extra.api_url;
     // The customer's own key, kept in the agent's vault.
     const ownKey = agent.decrypted_vault?.api_key;
+    let provider = agentProvider(agent.extra, ownKey);
+    let baseURL = provider;
     let apiKey = ownKey;
     let model = agent.extra.model;
 
@@ -741,18 +741,7 @@ export class ChatCompletionsHandler
       return [];
     }
 
-    const args = JSON.parse(respondCall.function.arguments) as {
-      messages: Array<
-        | { type: "text"; text: string }
-        | { type: "file"; uri: string; name?: string; text?: string }
-      >;
-    };
-
-    // A text with nothing in it has nothing to send: dropped, and a call left
-    // with none is the empty list, no reply.
-    const messages = (args.messages ?? []).filter(
-      (msg) => msg.type !== "text" || msg.text?.trim(),
-    );
+    const messages = respondMessages(respondCall.function.arguments);
 
     if (!messages.length) {
       log.info("Respond called with empty messages. No response to user.");
@@ -821,7 +810,7 @@ export class ChatCompletionsHandler
       const respondCall = message.tool_calls.find(
         (tc) =>
           tc.type === "function" &&
-          normalizeToolName(tc.function.name) === RESPOND_FUNCTION_NAME,
+          isRespondCall(tc.function.name, this.tools),
       );
 
       if (respondCall) {
@@ -846,7 +835,7 @@ export class ChatCompletionsHandler
         }
 
         if (name.includes(this.FUNCTION_NAME_SEPARATOR)) {
-          const [label, _name] = name.split(this.FUNCTION_NAME_SEPARATOR);
+          const [label, _name] = splitToolName(name);
 
           const toolInfo = this.tools.find(
             (t) => t.label === label && t.name === _name,

@@ -142,18 +142,19 @@ export const MediaTypes = [
   // the kinds above, published as a feed post, a reel or a story (`story`).
   "post",
   "reel",
+  "comment", // a comment that is a picture (CommentPart's file form)
 ] as const;
 
 /**
  * The media type of a file, by its kind, for what reads it as one (the media
- * preprocessor's prompts): a sticker is an image, and the kinds that are an
- * image or a video — the account's posts, Instagram's stories — are what
- * their mime type says.
+ * preprocessor's prompts): a sticker is an image, a comment's file too, and the
+ * kinds that are an image or a video — the account's posts, Instagram's
+ * stories — are what their mime type says.
  */
 export function mediaTypeOf(
   file: { kind: string; file: { mime_type: string } },
 ): string {
-  if (file.kind === "sticker") return "image";
+  if (file.kind === "sticker" || file.kind === "comment") return "image";
   if (
     ["post", "reel", "story", "ig_story", "story_mention", "story_reply"]
       .includes(file.kind)
@@ -252,13 +253,21 @@ type GroupInvitePart = DataPart<"group_invite", {
 }>;
 
 /**
- * The choices a bot offers in its message (whatsapp-web), `form` the shape
- * WhatsApp sent them in. `options` are what a reply can press: a text that
- * answers the message and names one, by title or by id, goes out as the press.
- * `links` leave the chat, or need WhatsApp's own app, which `action` names.
+ * The choices a bot offers in its message (whatsapp-web, telegram), `form` the
+ * shape the service sent them in, the last two Telegram's. `options` are what a
+ * reply can press: a text that answers the message and names one, by title or
+ * by id, goes out as the press. `links` leave the chat, or need the service's
+ * own app, which `action` names. `row` is a button's row on Telegram's
+ * keyboard.
  */
 export type Choices = {
-  form: "buttons" | "list" | "native_flow" | "template";
+  form:
+    | "buttons"
+    | "list"
+    | "native_flow"
+    | "template"
+    | "inline_keyboard"
+    | "reply_keyboard";
   header?: string;
   footer?: string;
   button?: string; // the label that opens a list
@@ -269,14 +278,21 @@ export type Choices = {
     section?: string;
     flow?: string;
     index?: number;
+    row?: number;
   }[];
-  links?: { title: string; url?: string; phone?: string; action?: string }[];
+  links?: {
+    title: string;
+    url?: string;
+    phone?: string;
+    action?: string;
+    row?: number;
+  }[];
 };
 
 /**
  * What a contact tapped (the Cloud API), or a bot's text with its choices
- * (whatsapp-web). Choices under a file or a place are on that message's
- * `interactive`.
+ * (whatsapp-web, telegram). Choices under a file or a place are on that
+ * message's `interactive`.
  */
 type InteractivePart = DataPart<
   "interactive",
@@ -387,6 +403,10 @@ export type SharePart = DataPart<"share", {
  * is the service's comment id, and a reply in the comment's thread names its
  * parent in `re_message_id`, as any reply does. A contact's chat shows their
  * comments and the account's answers under them (_shared/chat.ts).
+ *
+ * One that is a picture (TikTok) is a file part of kind `comment` instead, any
+ * words it has in `text`: a post's cover is a file of kind `post` the same way.
+ * Only received: no service takes a file in a comment.
  *
  * Outgoing, it is the account speaking in public: under the comment its
  * `re_message_id` names (TikTok, up to 1,200 characters), or on the post
@@ -570,8 +590,12 @@ export type IncomingMessage =
     re_message_id?: string; // replied, reacted or forwarded message id
     forwarded?: boolean;
     mentions?: Mention[];
-    /** The choices under a bot's file or place (whatsapp-web). */
+    /** The choices under a bot's file or place (whatsapp-web, telegram). */
     interactive?: Choices;
+    /** The part of the message it answers that it quotes (telegram). */
+    quote?: { text: string };
+    /** Where it was forwarded from, when the service says (telegram). */
+    forwarded_from?: { address?: string; name?: string; date?: string };
     referred_product?: {
       catalog_id: string;
       product_retailer_id: string;

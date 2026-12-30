@@ -25,6 +25,7 @@ import {
   type PostKind,
 } from "../_shared/supabase.ts";
 
+import { arm } from "../_shared/arm.ts";
 import {
   fetchMedia,
   logUnstored,
@@ -32,7 +33,7 @@ import {
   partWithoutMedia,
   retrying,
   storePicture,
-  storePostThumbnail,
+  storePostImage,
   uploadToStorage,
   withoutMedia,
 } from "../_shared/media.ts";
@@ -89,6 +90,29 @@ async function buildOrgAddressMap(
   }
 
   return map;
+}
+
+/**
+ * Whether we sent the message with this id: the dispatcher keeps every id
+ * Instagram gives it, on a row it marks `accepted`. An echo doesn't say which
+ * app sent it. One that comes before its id is kept is stored, and folded in
+ * then (commit_dispatched_message).
+ */
+async function sentByUs(
+  client: SupabaseClient<Database>,
+  organization_id: string,
+  external_id: string,
+): Promise<boolean> {
+  const { data } = await client
+    .from("messages")
+    .select("id")
+    .eq("organization_id", organization_id)
+    .eq("external_id", external_id)
+    .not("status->>accepted", "is", null)
+    .maybeSingle()
+    .throwOnError();
+
+  return data !== null;
 }
 
 /**
@@ -744,10 +768,11 @@ async function describePost(
   const read = await readPost(mediaId, accessToken);
   const { url, caption, timestamp } = read;
 
-  const cover = await storePostThumbnail(
+  const cover = await storePostImage(
     client,
     account.organization_id,
     "instagram",
+    "cover",
     mediaId,
     read.cover ?? said.cover,
   );
@@ -891,9 +916,6 @@ async function commentsToMessages(
           ...base,
           sender_address: comment.from.id,
           content,
-          // The column default, stated: rows upserted together take the same
-          // columns, and the account's own comments state theirs.
-          status: { pending: timestamp },
         },
     ];
   }));
@@ -1184,9 +1206,9 @@ async function processMessage(request: Request): Promise<Response> {
     });
   }
 
-  // Now iterate events synchronously to build messages/statuses. Username
-  // resolution has already been persisted (or is being persisted) upstream
-  // of the messages upsert below, so nothing here awaits it.
+  // Now iterate events to build messages/statuses. Username resolution has
+  // already been persisted (or is being persisted) upstream of the messages
+  // upsert below, so nothing here awaits it.
   const messages: MessageInsert[] = [];
   const statuses: MessageInsert[] = [];
   // DMs answering one of the account's stories.
@@ -1372,6 +1394,20 @@ async function processMessage(request: Request): Promise<Response> {
         const content = instagramMessageToContent(msg);
         if (!content) continue;
 
+        // What we sent is a row already: its echo only confirms it.
+        if (isEcho && await sentByUs(client, organization_id, msg.mid)) {
+          statuses.push({
+            organization_id,
+            external_id: msg.mid,
+            service: "instagram",
+            organization_address,
+            conversation_address: contact_address,
+            content: {} as OutgoingMessage,
+            status: { sent: timestamp },
+          });
+          continue;
+        }
+
         if (isEcho && !isSelf) {
           messages.push({
             organization_id,
@@ -1506,7 +1542,7 @@ async function processMessage(request: Request): Promise<Response> {
   // Statuses first so a status-only row exists for the content row to merge
   // onto; within a conflicting pair either order yields the same merged result.
   await upsertBatch("statuses", statuses);
-  await upsertBatch("messages", patchedMessages);
+  await upsertBatch("messages", patchedMessages.map(arm));
 
   return new Response();
 }

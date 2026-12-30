@@ -147,24 +147,26 @@ async function downloadImage(
 }
 
 /**
- * A post's cover, as a stored file. The services link it at a URL that
- * expires, so the post's publication keeps a copy when it is made, named
- * after its bytes like every stored file. Best effort: undefined when there
- * is no cover to keep (no link, or not an image a browser shows) or it could
- * not be stored, and the post goes without one.
+ * A post's cover, or a comment's picture, as a stored file: a copy of what the
+ * service links, named after its bytes like every stored file, kept when the
+ * row is made (a cover's link expires). Best effort: undefined when there is
+ * none to keep (no link, or not an image a browser shows) or it could not be
+ * stored, and the post or the comment goes without it.
  */
-export async function storePostThumbnail(
+export async function storePostImage(
   client: SupabaseClient,
   organization_id: string,
   service: "instagram" | "tiktok",
+  what: "cover" | "comment",
   item_id: string,
   url: string | undefined,
 ): Promise<{ uri: string; mime_type: string; size: number } | undefined> {
   if (!url) return;
   const details = { organization_id, service, item_id };
+  const name = what === "cover" ? "a post's cover" : "a comment's picture";
 
   try {
-    const file = await downloadImage(url, "a post's cover", details);
+    const file = await downloadImage(url, name, details);
     if (!file) return;
 
     const uri = await uploadToStorage(
@@ -175,7 +177,7 @@ export async function storePostThumbnail(
     );
     return { uri, mime_type: file.type, size: file.size };
   } catch (error) {
-    logUnstored("A post's cover was not stored", error, details);
+    logUnstored(`Could not store ${name}`, error, details);
   }
 }
 
@@ -236,7 +238,7 @@ export function logUnstored(
  *
  * The reason goes in `status.errors`, merged into the status the row already
  * states, so the writer's arming decision survives the failure — a history
- * replay's `pending: null`, Slack's explicit `pending`. A row that stated none
+ * replay's empty status, Slack's explicit `pending`. A row that stated none
  * ends up stating one, which leaves it unarmed, as the bridge's are.
  */
 export function withoutMedia(
@@ -387,7 +389,23 @@ export function getExternalFileMetadata(uri: string) {
   };
 }
 
-export async function getFileMetadata(client: SupabaseClient, uri: string) {
+/**
+ * What is known of a file by its uri. An agent can name a stored one that
+ * isn't there, which is `missing`: the caller tells it so, as there is nothing
+ * to send.
+ */
+export type FileMetadata = {
+  mime_type: string;
+  uri: string;
+  name?: string;
+  size?: number;
+  missing?: true;
+};
+
+export async function getFileMetadata(
+  client: SupabaseClient,
+  uri: string,
+): Promise<FileMetadata> {
   if (uri.startsWith("http://") || uri.startsWith("https://")) {
     return getExternalFileMetadata(uri);
   }
@@ -400,8 +418,12 @@ export async function getFileMetadata(client: SupabaseClient, uri: string) {
     .select("name, metadata, user_metadata")
     .eq("name", key)
     .eq("bucket_id", "media")
-    .single()
+    .maybeSingle()
     .throwOnError();
+
+  if (!data) {
+    return { mime_type: "application/octet-stream", uri, missing: true };
+  }
 
   return {
     mime_type: data.metadata.mimetype as string,

@@ -346,6 +346,16 @@ insert into public.organizations_addresses (organization_id, service, address, e
    '{"access_token": "act.fake", "refresh_token": "rft.fake"}', 'connected')
 ;
 
+-- Telegram accounts, by their user ids, the number apart: one that works, and
+-- one Telegram froze, which receives and cannot send.
+insert into public.organizations_addresses (organization_id, service, address, extra, status, issue) values
+  ('3a182d8d-d6d8-44bd-b021-029915476b8c', 'telegram', '700000001',
+   '{"device": "1234567890", "phone_number": "542604237120", "name": "Mountain Peaks", "username": "mountainpeaks", "profile": {"about": "Maps, carpets and jungle tours", "birthday": "--11-18"}}', 'connected', null),
+  ('3a182d8d-d6d8-44bd-b021-029915476b8c', 'telegram', '700000002',
+   '{"device": "1234567891", "phone_number": "542604237121"}', 'connected',
+   '{"reason": "restricted"}')
+;
+
 update billing.subscriptions
 set tier_id = 'free'
 where organization_id = '3a182d8d-d6d8-44bd-b021-029915476b8c';
@@ -375,6 +385,36 @@ insert into public.messages (id, conversation_id, organization_id, organization_
    '{"kind": "text", "text": "Yes, for 13 emeralds and a compass.", "type": "text", "version": "1"}', '{"sent": "2024-01-01T09:01:00Z", "delivered": "2024-01-01T09:01:05Z"}', now() - interval '5 minutes'),
   ('c9d0e1f2-a3b4-5c6d-7e8f-9a0b1c2d3e4f', 'f6a7b8c9-d0e1-2f3a-4b5c-6d7e8f9a0b1c', '3a182d8d-d6d8-44bd-b021-029915476b8c', '318232498042593', '541133525395', '541133525395', 'whatsapp', null,
    '{"kind": "text", "text": "I have 32 rotten flesh to trade.", "type": "text", "version": "1"}', '{"delivered": "2024-01-01T14:00:00Z"}', now() - interval '1 minute')
+;
+
+-- On Telegram: somebody by their user id, with the @username and number Telegram
+-- shows, and one the account wrote to first by their @handle, whose id came with
+-- the send.
+insert into public.contacts_addresses (organization_id, organization_address, service, address, extra) values
+  ('3a182d8d-d6d8-44bd-b021-029915476b8c', '700000001', 'telegram', '700000101', '{"name": "Parrot", "username": "parrot", "phone_number": "5491100000003"}'),
+  ('3a182d8d-d6d8-44bd-b021-029915476b8c', '700000001', 'telegram', '@llama', '{"name": "Llama", "username": "llama", "user_id": "700000102"}')
+;
+
+insert into public.conversations (id, organization_id, organization_address, address, service, name) values
+  ('a8c0d1e2-f3a4-4b5c-8d6e-7f8a9b0c1d2e', '3a182d8d-d6d8-44bd-b021-029915476b8c', '700000001', '700000101', 'telegram', 'Parrot'),
+  ('b9d1e2f3-a4b5-4c6d-9e7f-8a9b0c1d2e3f', '3a182d8d-d6d8-44bd-b021-029915476b8c', '700000001', '@llama', 'telegram', 'Llama')
+;
+
+insert into public.messages (conversation_id, organization_id, organization_address, conversation_address, sender_address, service, external_id, content, status, timestamp) values
+  ('a8c0d1e2-f3a4-4b5c-8d6e-7f8a9b0c1d2e', '3a182d8d-d6d8-44bd-b021-029915476b8c', '700000001', '700000101', '700000101', 'telegram', 'tgd.700000001.700000101.1',
+   '{"kind": "text", "text": "Is the **jungle** tour still on for tomorrow?", "type": "text", "version": "1"}', '{"edited": "2026-12-01T10:00:00Z"}', now() - interval '9 minutes'),
+  ('a8c0d1e2-f3a4-4b5c-8d6e-7f8a9b0c1d2e', '3a182d8d-d6d8-44bd-b021-029915476b8c', '700000001', '700000101', null, 'telegram', 'tgd.700000001.700000101.2',
+   '{"kind": "text", "text": "It is, at nine.", "type": "text", "version": "1"}', '{"sent": "2026-12-01T10:00:00Z", "read": "2026-12-01T10:00:02Z"}', now() - interval '8 minutes'),
+  ('a8c0d1e2-f3a4-4b5c-8d6e-7f8a9b0c1d2e', '3a182d8d-d6d8-44bd-b021-029915476b8c', '700000001', '700000101', '700000101', 'telegram', 'tgd.700000001.700000101.3',
+   '{"kind": "text", "text": "Can I bring the ocelot?", "type": "text", "version": "1"}', '{"read": "2026-12-01T10:00:00Z", "deleted": "2026-12-01T10:05:00Z"}', now() - interval '7 minutes 30 seconds'),
+  ('b9d1e2f3-a4b5-4c6d-9e7f-8a9b0c1d2e3f', '3a182d8d-d6d8-44bd-b021-029915476b8c', '700000001', '@llama', null, 'telegram', 'tgd.700000001.700000102.4',
+   '{"kind": "text", "text": "Hi! Your carpets are ready.", "type": "text", "version": "1"}', '{"sent": "2026-12-01T10:00:00Z"}', now() - interval '7 minutes'),
+  -- A heart from each side: Telegram's comes bare, without the selector that
+  -- makes it an emoji, and both show as one.
+  ('a8c0d1e2-f3a4-4b5c-8d6e-7f8a9b0c1d2e', '3a182d8d-d6d8-44bd-b021-029915476b8c', '700000001', '700000101', '700000101', 'telegram', null,
+   '{"version": "1", "type": "data", "kind": "reaction", "re_message_id": "tgd.700000001.700000101.2", "data": {"action": "added", "name": "❤", "unicode": "❤"}}', '{}', now() - interval '6 minutes'),
+  ('a8c0d1e2-f3a4-4b5c-8d6e-7f8a9b0c1d2e', '3a182d8d-d6d8-44bd-b021-029915476b8c', '700000001', '700000101', null, 'telegram', null,
+   '{"version": "1", "type": "data", "kind": "reaction", "re_message_id": "tgd.700000001.700000101.2", "data": {"action": "added", "unicode": "❤️"}}', '{"sent": "2026-12-01T10:00:00Z"}', now() - interval '5 minutes 30 seconds')
 ;
 
 -- ============================================================================
@@ -820,8 +860,12 @@ begin
       insert into public.conversations (id, organization_id, organization_address, address, service, type, external_id)
       values (_id, _org, _post.account, '', _post.service::public.service, 'publication', _post.external_id);
 
+      -- The diamonds' went out from here, by Spider: its bubble names them.
       insert into public.messages (conversation_id, sender_address, agent_id, external_id, content, status, timestamp)
-      values (_id, null, null, _post.external_id,
+      values (_id, null,
+        case _post.external_id when '18040000000000011' then
+          (select id from public.agents where organization_id = _org and name = 'Spider') end,
+        _post.external_id,
         jsonb_strip_nulls(jsonb_build_object(
           'version', '1', 'type', 'file', 'kind', _post.kind,
           'file', jsonb_build_object('mime_type', 'image/png', 'uri', 'https://minecraft.wiki/images/' || _post.cover),
@@ -995,6 +1039,37 @@ begin
     ) as m (metric, dimension, breakdown, value);
   end loop;
 end $$;
+
+-- A sticker under the ender pearl video, whose comment comes from TikTok with
+-- no text, nor anything else that says what it was, and then a picture.
+insert into public.contacts_addresses (organization_id, organization_address, service, address, extra) values
+  ('3a182d8d-d6d8-44bd-b021-029915476b8c', '-000mountainpeaks00000000000000000000', 'tiktok', 'tt-seed-phantom', '{"username": "phantom.nights", "name": "Phantom"}')
+;
+
+insert into public.conversations (organization_id, organization_address, address, service, type) values
+  ('3a182d8d-d6d8-44bd-b021-029915476b8c', '-000mountainpeaks00000000000000000000', 'tt-seed-phantom', 'tiktok', 'direct')
+;
+
+insert into public.messages (conversation_id, sender_address, external_id, content, status, timestamp) values
+  (md5('seed-post-7450000000000000011')::uuid, 'tt-seed-phantom', '7450000000000000021',
+   '{"version": "1", "type": "data", "kind": "comment", "data": {}, "text": ""}',
+   '{}', now() - interval '35 minutes'),
+  (md5('seed-post-7450000000000000011')::uuid, 'tt-seed-phantom', '7450000000000000022',
+   '{"version": "1", "type": "file", "kind": "comment", "text": "Traded mine for this",
+     "file": {"mime_type": "image/png", "uri": "https://minecraft.wiki/images/Emerald_JE3_BE3.png"}}',
+   '{}', now() - interval '34 minutes')
+;
+
+-- Phantom's comment under the book and quill video, liked by Goat.
+insert into public.messages (conversation_id, sender_address, agent_id, external_id, content, status, timestamp) values
+  (md5('seed-post-7450000000000000012')::uuid, 'tt-seed-phantom', null, '7450000000000000031',
+   '{"version": "1", "type": "data", "kind": "comment", "data": {}, "text": "Mine burned in the Nether. Starting over with this one 📖"}',
+   '{}', now() - interval '50 minutes'),
+  (md5('seed-post-7450000000000000012')::uuid, null,
+   (select id from public.agents where organization_id = '3a182d8d-d6d8-44bd-b021-029915476b8c' and name = 'Goat'), null,
+   '{"version": "1", "type": "data", "kind": "reaction", "re_message_id": "7450000000000000031", "data": {"action": "added", "unicode": "❤️"}}',
+   jsonb_build_object('sent', now()), now() - interval '48 minutes')
+;
 
 -- ============================================================================
 -- SCHEDULED (for Mountain Peaks): messages written through the API to go out

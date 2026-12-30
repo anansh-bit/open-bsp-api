@@ -14,9 +14,16 @@ import {
   contextHeaders,
   failedTurnNote,
   inContext,
+  isRespondCall,
+  LAST_STEP,
   normalizeToolName,
+  phoneOf,
   type RequestContext,
+  RESPOND_DESCRIPTION,
+  RESPOND_FUNCTION_NAME,
+  respondMessages,
   type ResponseContext,
+  splitToolName,
 } from "./base.ts";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { AgentTool } from "../index.ts";
@@ -53,13 +60,10 @@ type ResponsesResponse = OpenAI.Responses.Response;
 const multiMessageResponse = (agent: AgentRowWithExtra): boolean =>
   agent.extra.multi_message_response ?? true;
 
-const RESPOND_FUNCTION_NAME = "respond";
-
 const RESPOND_TOOL: ResponsesTool = {
   type: "function",
   name: RESPOND_FUNCTION_NAME,
-  description:
-    "Default tool. Always call this to send messages to the user, unless you need to call another tool first. Call with an empty messages array to skip responding.",
+  description: RESPOND_DESCRIPTION,
   strict: false,
   parameters: {
     type: "object",
@@ -323,12 +327,7 @@ export class ResponsesHandler
       now: dayjs.utc().format("dddd, YYYY-MM-DD HH:mm [UTC]"),
       user: {
         name: this.context.contact?.name,
-        // The '+address' spelling is a phone-space thing; a local DM's
-        // address is a roster of agent ids, not something to dial.
-        phone: this.context.conversation.service !== "local" &&
-            this.context.conversation.address
-          ? "+" + this.context.conversation.address
-          : undefined,
+        phone: phoneOf(this.context),
       },
       // Servers that could not be reached: their tools are not offered.
       ...(this.context.unavailable?.length
@@ -338,6 +337,7 @@ export class ResponsesHandler
           ),
         }
         : {}),
+      ...(this.context.last_step && { last_step: LAST_STEP }),
     };
 
     let instructions = inspect(contextInfo, {
@@ -360,7 +360,7 @@ export class ResponsesHandler
       parameters: tool.inputSchema as Record<string, unknown>,
     }));
 
-    if (multiMessageResponse(agent)) {
+    if (multiMessageResponse(agent) || this.context.last_step) {
       tools.push(RESPOND_TOOL);
     }
 
@@ -547,18 +547,7 @@ export class ResponsesHandler
   ): Promise<MessageInsert[]> {
     const { agent, conversation } = this.context;
 
-    const args = JSON.parse(respondCall.arguments) as {
-      messages: Array<
-        | { type: "text"; text: string }
-        | { type: "file"; uri: string; name?: string; text?: string }
-      >;
-    };
-
-    // A text with nothing in it has nothing to send: dropped, and a call left
-    // with none is the empty list, no reply.
-    const messages = (args.messages ?? []).filter(
-      (msg) => msg.type !== "text" || msg.text?.trim(),
-    );
+    const messages = respondMessages(respondCall.arguments);
 
     if (!messages.length) {
       log.info("Respond called with empty messages. No response to user.");
@@ -628,7 +617,7 @@ export class ResponsesHandler
     if (functionCalls.length) {
       // The virtual respond tool call, if present.
       const respondCall = functionCalls.find(
-        (fc) => normalizeToolName(fc.name) === RESPOND_FUNCTION_NAME,
+        (fc) => isRespondCall(fc.name, this.tools),
       );
 
       if (respondCall) {
@@ -646,7 +635,7 @@ export class ResponsesHandler
         const text = toolCall.arguments;
 
         if (name.includes(this.FUNCTION_NAME_SEPARATOR)) {
-          const [label, _name] = name.split(this.FUNCTION_NAME_SEPARATOR);
+          const [label, _name] = splitToolName(name);
 
           const toolInfo = this.tools.find(
             (t) => t.label === label && t.name === _name,

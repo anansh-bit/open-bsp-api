@@ -1,5 +1,5 @@
-// Generic inbound webhook for connector-based services (self-hosted bridges
-// such as the whatsmeow one). Where the Meta webhooks parse an external API's
+// Generic inbound webhook for the services with a bridge (_shared/bridge.ts):
+// whatsapp-web and telegram. Where the Meta webhooks parse an external API's
 // envelope, a connector adapts to OpenBSP and POSTs rows in our native shape;
 // this function only resolves the organization, stamps service columns, and
 // runs the same persistence the Meta webhooks do (upserts on the
@@ -7,12 +7,17 @@
 //
 // Each connector service is registered in config.toml as its own slug (e.g.
 // whatsapp-web-webhook) pointing at THIS entrypoint; the service is derived
-// from the slug. Adding a connector = a config.toml block + an env case in
-// connectorToken().
+// from the slug. Adding a connector = a config.toml block + its name among
+// BRIDGED.
 //
 // Contract (bearer-authenticated with the shared connector token):
 //
-//   POST /<slug>          JSON event batch (shape below)
+//   POST /<slug>/<organization_id>
+//                         a session's stream, contract 2 of the bridge's
+//                         API.md: { session, items: [{ type, body }] }, each
+//                         item a batch (shape below, and what a platform says
+//                         its own way: stream_batch.ts) or a word of the session
+//   POST /<slug>          JSON event batch (shape below), contract 1
 //   POST /<slug>/media    multipart form: file=<blob> [, name=<filename>]
 //                         [, folder=attachments|pictures], plus
 //                         organization_address; responds
@@ -29,8 +34,8 @@
 //     messages?:  [{ external_id, conversation_address, sender_address?,
 //                    sender_name?, conversation_name?, content, status?,
 //                    timestamp, muted?, archived? }],
-//     statuses?:  [{ external_id, conversation_address,
-//                    status }],         // delivery receipts
+//     statuses?:  [{ external_id, conversation_address, status,
+//                    up_to?, by? }],    // delivery receipts
 //     contacts?:  [{ address, extra? }],// names, avatars
 //     rooms?:     [{ address, name?, view? }], // a chat's line about itself
 //     edits?:     [{ original_message_id, conversation_address?,
@@ -43,11 +48,11 @@
 // All that waited through an outage comes in one batch, so several of its lines
 // can be about one message or one person. Lines of one kind leave the row they
 // would have left one at a time. Between kinds the order is this function's,
-// not the batch's: contacts, live messages, those with a status, then what is
-// said of a message, its receipts, edits and revokes. So a live message is new
-// when it lands, and wakes the agent and the media preprocessor, though its
-// batch also says that the account read it on another device. A batch posted
-// again finds its rows, and wakes nothing.
+// not the batch's: contacts, messages, then what is said of a message, its
+// receipts, edits and revokes. A live message wakes the agent and the media
+// preprocessor when it lands, though what is said of it came in an earlier
+// batch and made its row. A batch posted again finds its messages, and wakes
+// nothing.
 //
 // Of a room line OpenBSP keeps the conversation's name, and the account's mute
 // and archive of the chat when the line moves them (`view`); everything else a
@@ -62,10 +67,17 @@
 // false, so on live messages absence means unmuted/unarchived.
 //
 // Automation gating rides on the existing status.pending convention: a LIVE
-// message omits `status`, so the column default ({pending: now()}) arms the
-// agent/media-preprocessor triggers; HISTORY imports and echoes carry an
+// message omits `status`, and is stored with {pending: now()} (arm), which arms
+// the agent/media-preprocessor triggers; HISTORY imports and echoes carry an
 // explicit final status (e.g. {"read": ...}) and are therefore inert. Do not
 // add a separate history flag.
+//
+// A message or an edit names its author, the account itself among them:
+// sender_address equal to organization_address is the account's own, and is
+// stored without a sender, as a message's names a contact (dropOwnSender). One
+// of its own that states no status was sent all the same: it is stored as such,
+// never armed, which would send it again. A revoke names who deleted the
+// message, a group's admin among them, which says nothing of who wrote it.
 //
 // Reactions: content passes through verbatim, so connectors should emit the
 // cross-service ReactionPart shape (type 'data', kind 'reaction', text =
@@ -80,6 +92,7 @@ import * as log from "../_shared/logger.ts";
 import { timingSafeEqual } from "../_shared/crypto.ts";
 import {
   type ContactAddressInsert,
+  type ConversationUpdate,
   createUnsecureClient,
   type IncomingMessage,
   type IncomingStatus,
@@ -87,14 +100,119 @@ import {
   type OutgoingMessage,
   type OutgoingStatus,
 } from "../_shared/supabase.ts";
+import { arm } from "../_shared/arm.ts";
 import { MAX_STORAGE_UPLOAD_SIZE, uploadToStorage } from "../_shared/media.ts";
 import { mergeRepeats } from "../_shared/merge_patch.ts";
 import { isQuotaError } from "../_shared/connections.ts";
-import { isDatabaseUnavailable } from "../_shared/db_errors.ts";
+import { isDatabaseUnavailable, isRefusal } from "../_shared/db_errors.ts";
+import {
+  type BridgedService,
+  bridgeOf,
+  containerType,
+  isBridged,
+  isPhone,
+  type SessionWord,
+  takeSessionWord,
+} from "../_shared/bridge.ts";
+import { readIn } from "../_shared/in_list.ts";
 import { addressBook } from "../whatsapp-webhook/addresses.ts";
-import type { Database, Json } from "../_shared/db_types.ts";
+import type { Json } from "../_shared/db_types.ts";
+import type { TextEntity } from "../_shared/markdown.ts";
+import type { BridgeProfile } from "../_shared/types/extra_types.ts";
+import { storePictures, withStoredFiles, withStoredPicture } from "./files.ts";
+import { readBatch } from "./stream_batch.ts";
 
-type Service = Database["public"]["Enums"]["service"];
+export type Batch = {
+  /** The session, as the bridge names it (contract 2). */
+  session?: string;
+  organization_address: string;
+  messages?: Array<{
+    external_id: string;
+    /** The chat: group JID, or the peer address for direct chats */
+    conversation_address: string;
+    /** Who authored the message: the group participant, the DM peer, or the
+     * account itself, named as organization_address (see dropOwnSender). */
+    sender_address?: string;
+    /** What this account calls the author (address book first, pushname
+     * otherwise); on its own messages, what it calls itself. */
+    sender_name?: string;
+    /** The author's @handle, and their number when the service shows it to the
+     * account beside an address that is none (Telegram). */
+    sender_username?: string;
+    sender_phone?: string;
+    /** The group's subject, or the peer's name for a direct chat. */
+    conversation_name?: string;
+    content: Json;
+    status?: Record<string, Json>;
+    timestamp: string;
+    /** When a message of the past was last edited. */
+    edited_at?: string;
+    /** The chat's own mute/archive state when the message arrived; omitted
+     * when false, live traffic only. */
+    muted?: boolean;
+    archived?: boolean;
+  }>;
+  statuses?: Array<{
+    external_id: string;
+    // The chat the receipt belongs to. Required by the BEFORE INSERT
+    // trigger, which runs ahead of conflict detection and resolves a
+    // conversation even though the upsert only ever merges status.
+    conversation_address: string;
+    status: Record<string, Json>;
+    /** It speaks for every earlier message of the chat too, where the service
+     * says how far a chat is read (Telegram), and `by` whom: the account, on
+     * another device, or the other side. */
+    up_to?: boolean;
+    by?: string;
+  }>;
+  contacts?: Array<{
+    address: string;
+    extra?: Record<string, Json>;
+  }>;
+  /** What a chat says about itself: `name` the room's name now, `view`
+   * how the account's own app shows it when the line moves that. */
+  rooms?: Array<{
+    address: string;
+    name?: string;
+    view?: { archived?: boolean; muted?: boolean };
+  }>;
+  edits?: Array<{
+    original_message_id: string;
+    /** The chat and author, so an edit that comes before its message, or
+     * whose message never arrives, is the row (keep_edits). Without them it
+     * only lands on a message already stored. */
+    conversation_address?: string;
+    sender_address?: string;
+    text: string;
+    entities?: TextEntity[];
+    /** Who the new text names; absent when it names nobody. */
+    mentions?: { address?: string; name?: string }[];
+    /** The message's medium, when the edit changed it (Telegram). */
+    file?: { uri: string; mime_type: string; name?: string; size?: number };
+    timestamp: string;
+  }>;
+  revokes?: Array<{
+    original_message_id: string;
+    /** The chat, as an edit's; none where the service says only which message
+     * (Telegram's direct chats and basic groups). */
+    conversation_address?: string | null;
+    /** Who deleted it. */
+    sender_address?: string;
+    timestamp: string;
+  }>;
+};
+
+/** What the bridge posts to a session's own path (contract 2). */
+type StreamPost = {
+  /** The session, `<its number>@<its organization>`. */
+  session: string;
+  items: Array<
+    | { type: "batch"; body: Batch }
+    | { type: "event"; body: SessionWord & { session: string } }
+  >;
+};
+
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 /** Derives the service from the function slug (e.g. /whatsapp-web-webhook)
  * or, when invoked under the generic slug, from the subpath
@@ -106,28 +224,80 @@ function serviceFromRequest(req: Request): string {
   return slug.replace(/-webhook$/, "");
 }
 
-/** A phone number, as a connector writes one: digits alone. Groups and LIDs
- * carry their server. */
-const PHONE = /^\d+$/;
+/**
+ * Takes the account's own address off the lines it authored: a sender is a
+ * contact (messages.sender_address), and none means the account itself.
+ */
+function dropOwnSender(batch: Batch): void {
+  for (const line of [...(batch.messages ?? []), ...(batch.edits ?? [])]) {
+    if (line.sender_address === batch.organization_address) {
+      delete line.sender_address;
+    }
+  }
+}
+
+/** One person's address, on either service: digits alone. Groups and LIDs carry
+ * their server, or a sign. */
+const PERSON = /^\d+$/;
 
 /**
- * Rewrites the batch's phone numbers to the address the account's book files
- * each person under (addressBook): a number the dispatcher recorded as a
- * contact's address on the service becomes the address the account wrote.
+ * The address the account's book files each person under, by the one the service
+ * gives. For a number, addressBook's. A Telegram id is filed under the number or
+ * the @handle the account wrote to first, when the dispatcher recorded the id
+ * there: it does when the person had no chat under their id.
+ */
+async function filedAddresses(
+  client: Parameters<typeof addressBook>[0],
+  organization_id: string,
+  organization_address: string,
+  service: BridgedService,
+  people: string[],
+): Promise<Map<string, string>> {
+  const phones = people.filter((address) => isPhone(service, address));
+  const ids = people.filter((address) => !isPhone(service, address));
+  const filed = new Map<string, string>();
+
+  if (phones.length) {
+    const addressOf = await addressBook(
+      client,
+      organization_id,
+      organization_address,
+      service,
+      phones.map((phone) => ({ phone })),
+    );
+    for (const phone of phones) {
+      filed.set(phone, addressOf({ phone })?.address ?? phone);
+    }
+  }
+
+  const rows = await readIn(ids, (part) =>
+    client
+      .from("contacts_addresses")
+      .select("address, user_id:extra->>user_id")
+      .eq("organization_id", organization_id)
+      .eq("organization_address", organization_address)
+      .eq("service", service)
+      .in("extra->>user_id", part)
+      .order("address")
+      .throwOnError());
+
+  for (const row of rows as { address: string; user_id: string }[]) {
+    if (!filed.has(row.user_id)) filed.set(row.user_id, row.address);
+  }
+  return filed;
+}
+
+/**
+ * Rewrites the batch's people to the address the account's book files each
+ * under (filedAddresses): one the dispatcher recorded as a contact's address on
+ * the service becomes the address the account wrote.
  */
 async function fileUnderTheAddressBook(
   client: Parameters<typeof addressBook>[0],
   organization_id: string,
   organization_address: string,
-  service: Service,
-  batch: {
-    messages?: { conversation_address: string; sender_address?: string }[];
-    statuses?: { conversation_address: string }[];
-    contacts?: { address: string }[];
-    rooms?: { address: string }[];
-    edits?: { conversation_address?: string; sender_address?: string }[];
-    revokes?: { conversation_address?: string; sender_address?: string }[];
-  },
+  service: BridgedService,
+  batch: Batch,
 ): Promise<void> {
   const holders: Record<string, unknown>[] = [
     ...(batch.messages ?? []),
@@ -139,39 +309,31 @@ async function fileUnderTheAddressBook(
   ];
   const keys = ["conversation_address", "sender_address", "address"];
 
-  const phones = new Set<string>();
+  const people = new Set<string>();
   for (const holder of holders) {
     for (const key of keys) {
       const value = holder[key];
-      if (typeof value === "string" && PHONE.test(value)) phones.add(value);
+      if (typeof value === "string" && PERSON.test(value)) people.add(value);
     }
   }
-  if (phones.size === 0) return;
+  if (people.size === 0) return;
 
-  const addressOf = await addressBook(
+  const filed = await filedAddresses(
     client,
     organization_id,
     organization_address,
     service,
-    [...phones].map((phone) => ({ phone })),
+    [...people],
   );
 
   for (const holder of holders) {
     for (const key of keys) {
       const value = holder[key];
-      if (typeof value === "string" && PHONE.test(value)) {
-        holder[key] = addressOf({ phone: value })?.address ?? value;
+      if (typeof value === "string" && PERSON.test(value)) {
+        holder[key] = filed.get(value) ?? value;
       }
     }
   }
-}
-
-/** Per-service shared bearer token the connector authenticates with. */
-function connectorToken(service: string): string | null {
-  if (service === "whatsapp-web") {
-    return Deno.env.get("WHATSAPP_WEB_TOKEN") ?? "";
-  }
-  return null;
 }
 
 // What the handler throws is logged, and its answer tells the connector what to
@@ -183,6 +345,9 @@ function connectorToken(service: string): string | null {
 //   on is lost.
 // - 500, anything else, a batch it cannot read among them: it tries again for
 //   a few minutes alone, as the same batch may never go through.
+// A stream (contract 2) is posted again on any of them.
+// A line the database refuses for what it says is none of them: it is passed,
+// and the rest of its batch stands (writeLines).
 Deno.serve(async (req) => {
   try {
     return await handle(req);
@@ -209,20 +374,60 @@ Deno.serve(async (req) => {
   }
 });
 
+/**
+ * Writes lines in one statement. When the database refuses it, once more in
+ * halves, down to the line it refuses, which is tried again alone, as one that
+ * came while its chat was being deleted then lands. Refused again, it is logged
+ * and passed. Any other error says nothing of the lines, and throws: the
+ * connector posts them again.
+ */
+async function writeLines<Line>(
+  what: string,
+  lines: Line[],
+  write: (lines: Line[]) => PromiseLike<{ error: unknown }>,
+): Promise<void> {
+  if (lines.length === 0) return;
+
+  const refusalOf = async () => {
+    const { error } = await write(lines);
+    if (error && !isRefusal(error)) throw error;
+    return error as { code?: string; message: string } | null;
+  };
+
+  if (!await refusalOf()) return;
+
+  if (lines.length > 1) {
+    const half = lines.length >> 1;
+    await writeLines(what, lines.slice(0, half), write);
+    return await writeLines(what, lines.slice(half), write);
+  }
+
+  const refusal = await refusalOf();
+  if (!refusal) return;
+
+  // Never the line itself, which is somebody's message.
+  const { code, message } = refusal;
+  const { external_id, address } = lines[0] as Record<string, unknown>;
+  (isQuotaError(refusal) ? log.info : log.error)(
+    `The database refused a ${what}, which is passed`,
+    { code, error: message, external_id, address },
+  );
+}
+
 async function handle(req: Request): Promise<Response> {
   if (req.method !== "POST") {
     return new Response("Method not allowed", { status: 405 });
   }
 
-  const service = serviceFromRequest(req) as Service;
-  const expectedToken = connectorToken(service);
+  const service = serviceFromRequest(req);
 
-  if (expectedToken === null) {
+  if (!isBridged(service)) {
     return new Response(`No connector configured for service '${service}'`, {
       status: 404,
     });
   }
 
+  const expectedToken = bridgeOf(service).token;
   const authHeader = req.headers.get("Authorization");
   const token = authHeader?.replace(/^Bearer\s+/i, "") ?? "";
 
@@ -231,7 +436,21 @@ async function handle(req: Request): Promise<Response> {
   }
 
   const client = createUnsecureClient();
-  const isMedia = new URL(req.url).pathname.endsWith("/media");
+  const last = new URL(req.url).pathname.split("/").at(-1)!;
+
+  if (UUID.test(last)) {
+    const { session, items } = (await req.json()) as StreamPost;
+    if (!session?.endsWith(`@${last}`)) {
+      return new Response("The session is not of the path's organization", {
+        status: 400,
+      });
+    }
+
+    await takeStream(client, service, last, items);
+    return new Response();
+  }
+
+  const isMedia = last === "media";
 
   const resolveOrganization = async (
     organization_address: string | null,
@@ -295,67 +514,7 @@ async function handle(req: Request): Promise<Response> {
     return Response.json({ uri });
   }
 
-  const batch = (await req.json()) as {
-    organization_address?: string;
-    messages?: Array<{
-      external_id: string;
-      /** The chat: group JID, or the peer address for direct chats */
-      conversation_address: string;
-      /** The contact who authored the message (the group participant, or the
-       * DM peer); omitted when the account itself spoke (echoes, history). */
-      sender_address?: string;
-      /** What this account calls the author (address book first, pushname
-       * otherwise); absent for the account's own messages. */
-      sender_name?: string;
-      /** The group's subject, or the peer's name for a direct chat. */
-      conversation_name?: string;
-      content: Json;
-      status?: Record<string, Json>;
-      timestamp: string;
-      /** The chat's own mute/archive state when the message arrived; omitted
-       * when false, live traffic only. */
-      muted?: boolean;
-      archived?: boolean;
-    }>;
-    statuses?: Array<{
-      external_id: string;
-      // The chat the receipt belongs to. Required by the BEFORE INSERT
-      // trigger, which runs ahead of conflict detection and resolves a
-      // conversation even though the upsert only ever merges status.
-      conversation_address: string;
-      status: Record<string, Json>;
-    }>;
-    contacts?: Array<{
-      address: string;
-      extra?: Record<string, Json>;
-    }>;
-    /** What a chat says about itself: `name` the room's name now, `view`
-     * how the account's own app shows it when the line moves that. */
-    rooms?: Array<{
-      address: string;
-      name?: string;
-      view?: { archived?: boolean; muted?: boolean };
-    }>;
-    edits?: Array<{
-      original_message_id: string;
-      /** The chat and author, so an edit that comes before its message, or
-       * whose message never arrives, is the row (keep_edits). Without them it
-       * only lands on a message already stored. */
-      conversation_address?: string;
-      sender_address?: string;
-      text: string;
-      /** Who the new text names; absent when it names nobody. */
-      mentions?: Json[];
-      timestamp: string;
-    }>;
-    revokes?: Array<{
-      original_message_id: string;
-      /** The chat and author, as an edit's. */
-      conversation_address?: string;
-      sender_address?: string;
-      timestamp: string;
-    }>;
-  };
+  const batch = (await req.json()) as Batch;
 
   const organization_id = await resolveOrganization(
     batch.organization_address ?? null,
@@ -368,13 +527,131 @@ async function handle(req: Request): Promise<Response> {
     return new Response("Unknown organization address", { status: 404 });
   }
 
-  const organization_address = batch.organization_address!;
+  await storeBatch(client, service, organization_id, batch);
+  return new Response();
+}
+
+/**
+ * Takes a session's items in their order. All of them, or the post fails and
+ * they come again: what the database refuses, and what OpenBSP reads nothing
+ * of, is logged and passed, as the bridge would post it for ever.
+ */
+async function takeStream(
+  client: ReturnType<typeof createUnsecureClient>,
+  service: BridgedService,
+  organization_id: string,
+  items: StreamPost["items"],
+): Promise<void> {
+  for (const item of items) {
+    if (item.type === "event") {
+      await writeLines(
+        "word",
+        [item.body],
+        ([word]) =>
+          hearWord(client, service, { ...word, organization_id }).then(
+            () => ({ error: null }),
+            (error) => ({ error }),
+          ),
+      );
+    } else if (item.type === "batch") {
+      const { organization_address } = item.body;
+      const account = await readAccount(
+        client,
+        service,
+        organization_id,
+        organization_address,
+      );
+
+      if (account) {
+        await storeBatch(
+          client,
+          service,
+          organization_id,
+          await readBatch(client, organization_id, item.body),
+        );
+      } else {
+        // Deleted, or refused by the plan's connections as it was paired.
+        log.warn("Batch of an account that is gone", {
+          service,
+          organization_id,
+          organization_address,
+        });
+      }
+    } else {
+      const { type } = item as { type: string }; // one a newer bridge added
+      log.warn("Stream item not read", { service, type });
+    }
+  }
+}
+
+async function readAccount(
+  client: ReturnType<typeof createUnsecureClient>,
+  service: BridgedService,
+  organization_id: string,
+  address: string,
+) {
+  const { data } = await client
+    .from("organizations_addresses")
+    .select("extra")
+    .eq("organization_id", organization_id)
+    .eq("service", service)
+    .eq("address", address)
+    .is("deleted_at", null)
+    .maybeSingle()
+    .throwOnError();
+  return data;
+}
+
+/** A word of the stream: the account's own picture is stored before it is said. */
+async function hearWord(
+  client: ReturnType<typeof createUnsecureClient>,
+  service: BridgedService,
+  word: SessionWord & { session: string },
+): Promise<void> {
+  const { organization_id, address, session, extra } = word;
+  const profile = extra?.profile as BridgeProfile | undefined;
+
+  if (profile) {
+    const account = await readAccount(
+      client,
+      service,
+      organization_id,
+      address,
+    );
+    word.extra = {
+      ...extra,
+      profile: await withStoredPicture(
+        client,
+        { service, organization_id, session },
+        profile,
+        (account?.extra as { profile?: BridgeProfile } | null)?.profile,
+      ),
+    };
+  }
+
+  await takeSessionWord(client, service, word);
+}
+
+/** Writes a batch to the organization's account. */
+async function storeBatch(
+  client: ReturnType<typeof createUnsecureClient>,
+  service: BridgedService,
+  organization_id: string,
+  batch: Batch,
+): Promise<void> {
+  const { organization_address } = batch;
+  const holder = { service, organization_id, session: batch.session ?? "" };
+
+  // Before the address book, which can file the account's own number under
+  // another.
+  dropOwnSender(batch);
 
   // A number the service files its user under, where the account wrote
   // another (a Brazilian mobile with the 9 an older WhatsApp user goes
   // without): the connector names it in a send's answer, the dispatcher
   // records it on the contact, and what comes from it is filed under the
-  // written number, one contact and one conversation (addressBook). Before
+  // written number, one contact and one conversation (addressBook). So is a
+  // Telegram id, where the account wrote a number or a @handle. Before
   // anything is stored, so a sender's name lands on that contact too.
   await fileUnderTheAddressBook(
     client,
@@ -388,11 +665,18 @@ async function handle(req: Request): Promise<Response> {
   // the contacts feed, feed entries last so an explicit contact wins over a
   // per-message name within the batch.
   const contacts: ContactAddressInsert[] = [
-    ...(batch.messages ?? []).flatMap(({ sender_address, sender_name }) =>
-      sender_address && sender_name
-        ? [{ address: sender_address, extra: { name: sender_name } }]
-        : []
-    ),
+    ...(batch.messages ?? []).flatMap((message) => {
+      const { sender_address, sender_name, sender_username, sender_phone } =
+        message;
+      const extra = {
+        ...(sender_name && { name: sender_name }),
+        ...(sender_username && { username: sender_username }),
+        ...(sender_phone && { phone_number: sender_phone }),
+      };
+      return sender_address && Object.keys(extra).length
+        ? [{ address: sender_address, extra }]
+        : [];
+    }),
     ...(batch.contacts ?? []),
   ].map(({ address, extra }) => ({
     organization_id,
@@ -404,15 +688,16 @@ async function handle(req: Request): Promise<Response> {
     extra: extra ?? {},
   }));
 
-  if (contacts.length > 0) {
-    // Conflict target defaults to the PK (organization_id,
-    // organization_address, service, address); extra is folded in by the
-    // merge_update trigger.
-    await client
-      .from("contacts_addresses")
-      .upsert(mergeRepeats(contacts, (row) => row.address, ["extra"]))
-      .throwOnError();
-  }
+  await storePictures(client, holder, contacts);
+
+  // Conflict target defaults to the PK (organization_id,
+  // organization_address, service, address); extra is folded in by the
+  // merge_update trigger.
+  await writeLines(
+    "contact",
+    mergeRepeats(contacts, (row) => row.address, ["extra"]),
+    (rows) => client.from("contacts_addresses").upsert(rows),
+  );
 
   // Delivery receipts ride as outgoing rows with empty content, exactly like
   // the Meta webhooks: the row exists (the dispatcher inserted it), so the
@@ -420,8 +705,11 @@ async function handle(req: Request): Promise<Response> {
   // upserting statuses and messages in two separate statements.
   // One batch can carry several receipts for the same message: each reader of
   // a group's, or all that came while the bridge was away.
+  const [readMarks, receipts] = [true, false].map((upTo) =>
+    (batch.statuses ?? []).filter((status) => !!status.up_to === upTo)
+  );
   const statuses = mergeRepeats(
-    (batch.statuses ?? []).map((status): MessageInsert => ({
+    receipts.map((status): MessageInsert => ({
       organization_id,
       service,
       organization_address,
@@ -446,9 +734,10 @@ async function handle(req: Request): Promise<Response> {
         timestamp: message.timestamp,
       };
 
-      // Status is omitted for live messages so the column default
-      // ({pending: now()}) arms automation; explicit for history/echoes so
-      // they stay inert.
+      // A contact's live messages state no status here, and are armed as they
+      // are stored (arm); history and echoes state theirs, and stay inert. The
+      // account's own always states one: without it, the column's default would
+      // send it again.
       return message.sender_address
         ? {
           ...base,
@@ -461,9 +750,8 @@ async function handle(req: Request): Promise<Response> {
         : {
           ...base,
           content: message.content as unknown as OutgoingMessage,
-          ...(message.status && {
-            status: message.status as OutgoingStatus,
-          }),
+          status: (message.status ??
+            { sent: message.timestamp }) as OutgoingStatus,
         };
     },
   );
@@ -471,55 +759,44 @@ async function handle(req: Request): Promise<Response> {
   // Conversations are normally minted by before_insert_on_messages, which
   // defaults `type` to direct — right for every 1:1 chat and wrong for anything
   // else. Only the connector can tell the difference, and it tells it by the
-  // address: the whatsmeow bridge sends a bare phone number for direct chats
-  // and a full JID otherwise, whose domain names the kind (the same test its
-  // dispatcher applies in reverse). So pre-create those rows before the
-  // messages land.
+  // address (containerType). So pre-create those rows before the messages land.
   //
   // ignoreDuplicates: an existing conversation is left exactly as it is — this
   // classifies new ones, it does not retype old ones.
-  const containerType = (address: string): "group" | "broadcast" | undefined =>
-    address.endsWith("@g.us")
-      ? "group"
-      : address.endsWith("@broadcast")
-      ? "broadcast"
-      : undefined;
-
   const containers = new Map<string, "group" | "broadcast">();
 
   for (const { conversation_address } of messages) {
     if (!conversation_address) continue;
 
-    const type = containerType(conversation_address);
+    const type = containerType(service, conversation_address);
 
     if (type) containers.set(conversation_address, type);
   }
 
-  if (containers.size > 0) {
-    await client
-      .from("conversations")
-      .upsert(
-        [...containers].map(([address, type]) => ({
-          organization_id,
-          service,
-          organization_address,
-          address,
-          type,
-        })),
-        {
+  await writeLines(
+    "conversation",
+    [...containers].map(([address, type]) => ({
+      organization_id,
+      service,
+      organization_address,
+      address,
+      type,
+    })),
+    (rows) =>
+      client
+        .from("conversations")
+        .upsert(rows, {
           onConflict: "organization_id,service,organization_address,address",
           ignoreDuplicates: true,
-        },
-      )
-      .throwOnError();
-  }
+        }),
+  );
 
   // A message named twice (one that did not decrypt, then its content) lands
   // twice, as an edit lands after its message: ON CONFLICT cannot touch a row
   // twice in one statement. Merging the two here would not do: what stands of
   // a message is for its triggers to say, as a stored file does over its
   // placeholder (keep_stored_media).
-  const upsertBatch = async (label: string, rows: MessageInsert[]) => {
+  const upsertBatch = async (what: string, rows: MessageInsert[]) => {
     const turns: MessageInsert[][] = [];
     const named = new Map<string, number>();
 
@@ -531,31 +808,62 @@ async function handle(req: Request): Promise<Response> {
     }
 
     for (const turn of turns) {
-      const { error } = await client
-        .from("messages")
-        .upsert(turn, { onConflict: "organization_id,external_id" });
-
-      if (error) {
-        log.error(`Failed to upsert ${label}`, {
-          error,
-          service,
-          organization_address,
-          count: turn.length,
-        });
-        throw error;
-      }
+      await writeLines(what, turn, (rows) =>
+        client
+          .from("messages")
+          .upsert(rows, { onConflict: "organization_id,external_id" }));
     }
   };
 
-  // Live (status-less) rows go in their own statement: PostgREST normalizes a
-  // batch to the union of its columns, so mixing them with stamped rows would
-  // send status: null — violating NOT NULL instead of applying the column
-  // default ({pending: now()}). They go first: only a new row wakes the agent
-  // and the media preprocessor, so whatever else the batch has of a message,
-  // the same message with a status or a receipt of it, lands on the live one.
-  await upsertBatch("live messages", messages.filter((m) => !m.status));
-  await upsertBatch("stamped messages", messages.filter((m) => m.status));
-  await upsertBatch("statuses", statuses);
+  // A message comes with its file stored, or with why it could not be, which is
+  // a status.
+  for await (const rows of withStoredFiles(client, holder, messages)) {
+    await upsertBatch("message", rows.map(arm));
+  }
+  await upsertBatch("status", statuses);
+
+  // How far a chat is read, said of the newest message read: the unread ones
+  // up to it are, too. The other side reads the account's; the account, on
+  // another device, everybody else's, kept under its address: of those nothing
+  // is owed (Receipt). It lands on what is stored, and is no row of its own.
+  for (const { external_id, conversation_address, status, by } of readMarks) {
+    const isOwn = by === organization_address;
+
+    const { data: newest } = await client
+      .from("messages")
+      .select("timestamp")
+      .eq("organization_id", organization_id)
+      .eq("external_id", external_id)
+      .maybeSingle()
+      .throwOnError();
+
+    for (const [kind, said] of Object.entries(status)) {
+      const at = typeof said === "string"
+        ? said
+        : Object.values(said as Record<string, string>)[0];
+
+      await writeLines("receipt", [{ external_id }], () => {
+        const read = client
+          .from("messages")
+          .update({
+            status: {
+              [kind]: isOwn ? { [organization_address]: at } : said,
+            } as IncomingStatus,
+          })
+          .eq("organization_id", organization_id)
+          .eq("organization_address", organization_address)
+          .eq("service", service)
+          .eq("conversation_address", conversation_address)
+          .lte("timestamp", newest?.timestamp ?? at)
+          .not("external_id", "is", null)
+          .is(`status->>${kind}`, null);
+
+        return isOwn
+          ? read.not("sender_address", "is", null)
+          : read.is("sender_address", null);
+      });
+    }
+  }
 
   // Per-message conversation facts, applied after the upserts so rows the
   // batch itself minted exist: the denormalized name, and the chat's own
@@ -583,23 +891,30 @@ async function handle(req: Request): Promise<Response> {
     conversationFacts.set(message.conversation_address, facts);
   }
 
+  const patchConversation = async (
+    address: string,
+    patch: ConversationUpdate,
+  ) => {
+    if (Object.keys(patch).length === 0) return;
+
+    await writeLines("conversation", [{ address }], () =>
+      client
+        .from("conversations")
+        .update(patch)
+        .eq("organization_id", organization_id)
+        .eq("service", service)
+        .eq("address", address));
+  };
+
   for (const [address, facts] of conversationFacts) {
-    const patch: Record<string, Json> = {};
+    const patch: ConversationUpdate = {};
 
     if (facts.name) patch.name = facts.name;
     if (facts.muted !== undefined) {
       patch.extra = { muted: facts.muted, archived: facts.archived ?? false };
     }
 
-    if (Object.keys(patch).length === 0) continue;
-
-    await client
-      .from("conversations")
-      .update(patch)
-      .eq("organization_id", organization_id)
-      .eq("service", service)
-      .eq("address", address)
-      .throwOnError();
+    await patchConversation(address, patch);
   }
 
   // A room's name and the account's own mute and archive of it land on the
@@ -607,7 +922,7 @@ async function handle(req: Request): Promise<Response> {
   // authoritative word — wins within a batch; a line for a chat with no
   // conversation yet matches no rows, which is fine.
   for (const room of batch.rooms ?? []) {
-    const patch: Record<string, Json> = {};
+    const patch: ConversationUpdate = {};
 
     if (room.name) patch.name = room.name;
 
@@ -617,15 +932,7 @@ async function handle(req: Request): Promise<Response> {
     if (room.view?.archived !== undefined) view.archived = room.view.archived;
     if (Object.keys(view).length > 0) patch.extra = view;
 
-    if (Object.keys(patch).length === 0) continue;
-
-    await client
-      .from("conversations")
-      .update(patch)
-      .eq("organization_id", organization_id)
-      .eq("service", service)
-      .eq("address", room.address)
-      .throwOnError();
+    await patchConversation(room.address, patch);
   }
 
   // Edits and revokes are rows keyed by their message's external id, after
@@ -636,44 +943,51 @@ async function handle(req: Request): Promise<Response> {
   const land = async (
     change: {
       original_message_id: string;
-      conversation_address?: string;
+      conversation_address?: string | null;
       sender_address?: string;
       timestamp: string;
     },
     patch: Pick<MessageInsert, "content" | "status">,
   ) => {
+    const external_id = change.original_message_id;
+
     if (!change.conversation_address) {
-      await client
-        .from("messages")
-        .update(patch)
-        .eq("organization_id", organization_id)
-        .eq("external_id", change.original_message_id)
-        .throwOnError();
+      await writeLines("change", [{ external_id }], () =>
+        client
+          .from("messages")
+          .update(patch)
+          .eq("organization_id", organization_id)
+          .eq("external_id", external_id));
       return;
     }
 
-    await client
-      .from("messages")
-      .upsert({
-        organization_id,
-        service,
-        organization_address,
-        external_id: change.original_message_id,
-        conversation_address: change.conversation_address,
-        sender_address: change.sender_address ?? null,
-        ...patch,
-        timestamp: change.timestamp,
-      }, { onConflict: "organization_id,external_id" })
-      .throwOnError();
+    const row = {
+      organization_id,
+      service,
+      organization_address,
+      external_id,
+      conversation_address: change.conversation_address,
+      sender_address: change.sender_address ?? null,
+      ...patch,
+      timestamp: change.timestamp,
+    } as MessageInsert;
+
+    for await (const rows of withStoredFiles(client, holder, [row])) {
+      await upsertBatch("change", rows);
+    }
   };
 
   for (const edit of batch.edits ?? []) {
     // The edit's mentions replace the message's: without any, it names nobody.
+    // One with a medium replaces that too, whose kind its type says.
+    const { file } = edit;
+    const kind = file && /^(image|video|audio)\//.exec(file.mime_type)?.[1];
     await land(edit, {
       content: {
         version: "1",
-        type: "text",
-        kind: "text",
+        ...(file
+          ? { type: "file", kind: kind ?? "document", file }
+          : { type: "text", kind: "text" }),
         text: edit.text,
         ...(edit.mentions?.length && { mentions: edit.mentions }),
       } as unknown as IncomingMessage,
@@ -682,11 +996,11 @@ async function handle(req: Request): Promise<Response> {
   }
 
   for (const revoke of batch.revokes ?? []) {
-    await land(revoke, {
+    // Whoever deleted a message need not have written it, and a row without a
+    // sender would take theirs (preserve_message_addressing).
+    await land({ ...revoke, sender_address: undefined }, {
       content: {} as IncomingMessage,
       status: { deleted: revoke.timestamp } as IncomingStatus,
     });
   }
-
-  return new Response();
 }

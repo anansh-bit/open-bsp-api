@@ -168,6 +168,19 @@ on public.messages
 using btree (organization_id, sender_address, timestamp desc)
 where content->>'kind' = 'comment';
 
+-- An account's Telegram messages by the number Telegram gives each, which is all
+-- that some deletes name (telegram_messages_numbered). Partial, so it holds the
+-- chats that share a numbering alone: a channel or supergroup, -100 and ten
+-- digits or more, has its own.
+create index messages_telegram_number_idx
+on public.messages
+using btree (
+  organization_id,
+  organization_address,
+  split_part(external_id, '.', 4)
+)
+where service = 'telegram' and conversation_address !~ '^-100\d{10}';
+
 -- An organization's rows by the link they carry: a shared post is matched to
 -- the account's own post by its permalink (instagram-webhook linkShares).
 -- Partial, so it holds the shares and posts alone.
@@ -199,10 +212,24 @@ when (
 )
 execute function public.edge_function('/agent-client', 'post');
 
--- The internal mirror of the trigger above: `agent_id` is authorship in
--- member space the way `sender_address` is in contact space. Only `local`
--- and only armed rows; whether the room actually IS an AI DM is the
--- function's question — a WHEN clause cannot look inside the address. The
+-- The same message, when a receipt or an edit came before it and made its row:
+-- it arrives as the update that arms the row (see set_message_arrival).
+create trigger handle_incoming_message_to_agent_on_update
+after update
+on public.messages
+for each row
+when (
+  new.sender_address is not null
+  and new.service not in ('local'::public.service, 'slack'::public.service)
+  and (old.status ->> 'pending') is null
+  and (new.status ->> 'pending') is not null
+)
+execute function public.edge_function('/agent-client', 'post');
+
+-- The internal mirror of handle_incoming_message_to_agent: `agent_id` is
+-- authorship in member space the way `sender_address` is in contact space.
+-- Only `local` and only armed rows; whether the room actually IS an AI DM is
+-- the function's question — a WHEN clause cannot look inside the address. The
 -- internal clause mirrors the dispatch trigger's: writers insert record-only
 -- rows unarmed, but an AI waking up to a tool trace should not depend on
 -- writer discipline either.
@@ -233,6 +260,10 @@ execute function public.local_message_to_agent();
 --
 -- A message's first read or typing has no earlier value: `is distinct from`
 -- counts null → value as a change, where `<>` yields null and never fires.
+--
+-- A read by who read it (an object, see Receipt) is what the service said, as
+-- the account read a group on its phone, and one mark can say it of hundreds
+-- of messages (generic-webhook): nothing is owed for it.
 create trigger handle_mark_as_read_to_dispatcher
 after update
 on public.messages
@@ -242,7 +273,10 @@ when (
   and new.service not in ('local'::public.service, 'slack'::public.service)
   and new.content ->> 'kind' is distinct from 'comment'
   and (
-    (old.status ->> 'read') is distinct from (new.status ->> 'read')
+    (
+      (old.status ->> 'read') is distinct from (new.status ->> 'read')
+      and jsonb_typeof(new.status -> 'read') is distinct from 'object'
+    )
     or (old.status ->> 'typing') is distinct from (new.status ->> 'typing')
   )
   and (new.status ->> 'pending') is not null
@@ -334,6 +368,27 @@ when (
 )
 execute function public.edge_function('/media-preprocessor', 'post');
 
+-- A contact's file that arrives on a row already there, as
+-- handle_incoming_message_to_agent_on_update. One of the account's armed again
+-- (requeue_dispatch) was preprocessed when it was written.
+create trigger handle_message_to_media_preprocessor_on_update
+after update
+on public.messages
+for each row
+when (
+  new.sender_address is not null
+  and (old.status ->> 'pending') is null
+  and (new.status ->> 'pending') is not null
+  and (
+    (new.content ->> 'type') = 'file'
+    or (
+      (new.content ->> 'type') = 'parts'
+      and (new.content -> 'parts') @> '[{"type": "file"}]'
+    )
+  )
+)
+execute function public.edge_function('/media-preprocessor', 'post');
+
 create trigger capture_webhook_inserts
 after insert
 on public.messages
@@ -381,6 +436,19 @@ before update
 on public.messages
 for each row
 execute function public.preserve_message_addressing();
+
+-- What a contact's live message does to a row already there. Named to sort
+-- after preserve_addressing, which says whose the row is, and before
+-- set_status, which merges what this one leaves of the status.
+create trigger set_arrival
+before update
+on public.messages
+for each row
+when (
+  new.sender_address is not null
+  and (new.status ->> 'pending') is not null
+)
+execute function public.set_message_arrival();
 
 create trigger set_message
 before update

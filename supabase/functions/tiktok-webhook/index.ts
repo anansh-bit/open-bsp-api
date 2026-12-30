@@ -5,6 +5,7 @@ import {
   type ContactAddressInsert,
   createUnsecureClient,
   type Database,
+  type FilePart,
   type IncomingMessage,
   type MessageInsert,
   type OrganizationAddressRow,
@@ -29,12 +30,13 @@ import {
   type TikTokVideo,
   verifySignature,
 } from "../_shared/tiktok.ts";
+import { arm } from "../_shared/arm.ts";
 import {
   fetchMedia,
   logUnstored,
   MAX_STORAGE_UPLOAD_SIZE,
   storePicture,
-  storePostThumbnail,
+  storePostImage,
   uploadToStorage,
   withoutMedia,
 } from "../_shared/media.ts";
@@ -671,7 +673,7 @@ async function persist(client: Client, event: Event) {
 
   // Statuses and messages go in separate statements: Postgres' ON CONFLICT
   // cannot affect the same row twice in one (see instagram-webhook).
-  for (const rows of [statuses, downloaded]) {
+  for (const rows of [statuses, downloaded.map(arm)]) {
     if (rows.length === 0) continue;
 
     await client
@@ -693,9 +695,10 @@ function postAccount(account: OrganizationAddressRow): PostAccount {
 }
 
 /**
- * One of the account's posts for its publication, as TikTok describes it: its
- * caption, its link and its cover, stored as the post's file (TikTok's link to
- * it expires). With no cover, the post is known by its id alone.
+ * One of the account's posts for its publication, as TikTok describes it: when
+ * it was published, its caption, its link and its cover, stored as the post's
+ * file (TikTok's link to it expires). With no cover, the post is known by its
+ * id alone.
  */
 async function describeVideo(
   client: Client,
@@ -703,16 +706,18 @@ async function describeVideo(
   video_id: string,
   video: TikTokVideo | undefined,
 ): Promise<PostSeen> {
-  const cover = await storePostThumbnail(
+  const cover = await storePostImage(
     client,
     account.organization_id,
     "tiktok",
+    "cover",
     video_id,
     video?.thumbnail_url,
   );
 
   const url = video?.share_url;
   const text = video?.caption ? { text: video.caption } : {};
+  const seconds = Number(video?.create_time);
 
   return {
     content: cover
@@ -724,6 +729,7 @@ async function describeVideo(
         ...text,
       }
       : { type: "data", kind: "post", data: { ...(url && { url }) }, ...text },
+    ...(seconds && { timestamp: new Date(seconds * 1000).toISOString() }),
   };
 }
 
@@ -905,14 +911,26 @@ async function persistComment(client: Client, payload: TikTokWebhookPayload) {
   const parent_id = [event.parent_comment_id, comment?.parent_comment_id]
     .find((id) => id && id !== "0");
 
+  const picture = await storePostImage(
+    client,
+    account.organization_id,
+    "tiktok",
+    "comment",
+    comment_id,
+    comment?.image_url,
+  );
+  const text = comment?.text ?? event.text ?? "";
+
   const content = {
     version: "1",
-    type: "data",
-    kind: "comment",
-    data: {},
-    text: comment?.text ?? event.text ?? "",
+    ...(picture
+      ? { type: "file", kind: "comment", file: picture, ...(text && { text }) }
+      : { type: "data", kind: "comment", data: {}, text }),
     ...(parent_id && { re_message_id: parent_id }),
-  } satisfies CommentPart & { version: "1"; re_message_id?: string };
+  } satisfies (CommentPart | FilePart) & {
+    version: "1";
+    re_message_id?: string;
+  };
 
   const addressing = {
     organization_id: account.organization_id,
@@ -982,14 +1000,17 @@ async function persistComment(client: Client, payload: TikTokWebhookPayload) {
 
   await client
     .from("messages")
-    .upsert({
-      ...addressing,
-      conversation_id,
-      sender_address: author,
-      external_id: comment_id,
-      content,
-      timestamp,
-    }, { onConflict: "organization_id,external_id" })
+    .upsert(
+      arm({
+        ...addressing,
+        conversation_id,
+        sender_address: author,
+        external_id: comment_id,
+        content,
+        timestamp,
+      }),
+      { onConflict: "organization_id,external_id" },
+    )
     .throwOnError();
 
   log.info("TikTok comment persisted", {
