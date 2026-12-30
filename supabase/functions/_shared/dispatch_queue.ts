@@ -57,7 +57,7 @@ export function serveDispatcher(options: {
   answered?: (error: unknown) => boolean;
 }): void {
   Deno.serve(async (req) => {
-    if (!isServiceRole(req.headers.get("apikey"))) {
+    if (!isServiceRole(req.headers.get("Authorization"))) {
       return new Response("Unauthorized", { status: 401 });
     }
 
