@@ -115,5 +115,17 @@ export function isServiceRole(
   const key = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
   const token = authorization?.replace("Bearer ", "");
 
-  return !!key && !!token && timingSafeEqual(token, key);
+  const matches = !!key && !!token && timingSafeEqual(token, key);
+
+  console.log("SERVICE ROLE AUTH DIAGNOSTIC", {
+    authorizationPresent: !!authorization,
+    bearerPrefixPresent: authorization?.startsWith("Bearer ") ?? false,
+    keyPresent: !!key,
+    tokenPresent: !!token,
+    keyLength: key?.length ?? 0,
+    tokenLength: token?.length ?? 0,
+    matches,
+  });
+
+  return matches;
 }
