@@ -133,5 +133,3 @@ export function isServiceRole(
 
   return !!key && !!token && timingSafeEqual(token, key);
 }
-  return !!key && !!token && timingSafeEqual(token, key);
-}
