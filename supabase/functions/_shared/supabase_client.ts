@@ -112,9 +112,6 @@ export function createUnsecureClient() {
 export function isServiceRole(
   authorization: string | null | undefined,
 ): boolean {
-  export function isServiceRole(
-  authorization: string | null | undefined,
-): boolean {
   const key = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
   const token = authorization?.replace("Bearer ", "");
 
@@ -134,5 +131,7 @@ export function isServiceRole(
     newSecretKeyLength: secretKeys.default?.length ?? 0,
   });
 
+  return !!key && !!token && timingSafeEqual(token, key);
+}
   return !!key && !!token && timingSafeEqual(token, key);
 }
